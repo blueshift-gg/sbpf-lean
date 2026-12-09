@@ -17,7 +17,7 @@ open Sbpf
 #guard Syscall.all.all fun sc => syscallOfHash (syscallHash sc.name) = some sc
 #guard syscallHash "sol_log_" = 0x207559bd
 #guard syscallHash "abort" = 0xb6fc1a11
-#guard syscallOfHash (syscallHash "sol_log_") = none
+#guard syscallOfHash (syscallHash "sol_get_fees_sysvar") = none
 
 def I (opc : UInt8) (dst src : Fin 16) (off : Int16) (imm : Int32) : Insn :=
   { opc, dst, src, off, imm }

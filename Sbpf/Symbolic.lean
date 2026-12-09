@@ -391,7 +391,7 @@ def SysWrites (W : BitVec 64 → Prop) (sc : Syscall) (s : State) : Prop :=
   | .memcpy | .memmove | .memset => ∀ x, (x - s.reg 1).toNat < (s.reg 3).toNat → W x
   | .memcmp => AllBytes W (s.reg 4) 4
   | .remainingCu => True
-  | .setReturnData => False
+  | _ => False
 
 @[simp] theorem wpE_sysTranslate {α : Type} (s : State) (st : Bool) (a : BitVec 64) (n : Nat)
     (f : Unit → Except Fault α) (k : α → Prop) :
@@ -480,24 +480,24 @@ return data, CU (its cost was charged before the body), `r10` and every byte out
 its footprint. -/
 theorem Syscall.body_keeps {W : BitVec 64 → Prop} {sc : Syscall} {s t : State}
     (hw : SysWrites W sc s) (h : sc.body s = .ok t) : Keeps W s t := by
-  cases sc with
-  | memcpy =>
+  cases sc
+  case memcpy =>
     rw [Syscall.memcpy_ok h]
     exact (Keeps.mem_range hw (fun x hx => copyMem_of_not_mem hx)).setReg0 _
-  | memmove =>
+  case memmove =>
     rw [Syscall.memmove_ok h]
     exact (Keeps.mem_range hw (fun x hx => copyMem_of_not_mem hx)).setReg0 _
-  | memset =>
+  case memset =>
     rw [Syscall.memset_ok h]
     exact (Keeps.mem_range hw (fun x hx => fillMem_of_not_mem hx)).setReg0 _
-  | memcmp =>
+  case memcmp =>
     obtain ⟨v, rfl⟩ := Syscall.memcmp_ok h
     exact (Keeps.store (W := W) (s := s) hw v s.pc).setReg0 _
-  | remainingCu =>
+  case remainingCu =>
     simp only [Syscall.body] at h
     cases h
     exact (Keeps.refl W s).setReg0 _
-  | setReturnData => exact hw.elim
+  all_goals exact hw.elim
 
 /-! ### Success of a syscall body, in closed form
 
@@ -515,9 +515,10 @@ def sysPre (sc : Syscall) (s : State) : Prop :=
   | .memset => n = 0 ∨ AccOk s.regions true (s.reg 1) n
   | .memcmp =>
       (n = 0 ∨ AccOk s.regions false (s.reg 1) n) ∧ (n = 0 ∨ AccOk s.regions false (s.reg 2) n) ∧
-      ∃ r, translate s.regions true (s.reg 4) 4 = .ok r ∧ (s.reg 4 - r.start).toNat % 4 = 0
+      ∃ r, translate s.regions true (s.reg 4) 4 = .ok r ∧
+        (r.hostOff + (s.reg 4 - r.start).toNat) % 4 = 0
   | .remainingCu => True
-  | .setReturnData => False
+  | _ => False
 
 /-- The state a successful syscall body leaves. -/
 def sysPost (sc : Syscall) (s : State) : State :=
@@ -529,7 +530,7 @@ def sysPost (sc : Syscall) (s : State) : State :=
     let v := BitVec.ofInt 64 (memcmpResult s.mem (s.reg 1) (s.reg 2) n)
     ({ s with mem := writeLE s.mem (s.reg 4) 4 v }).setReg 0 0
   | .remainingCu => s.setReg 0 (BitVec.ofNat 64 s.cu)
-  | .setReturnData => s
+  | _ => s
 
 theorem sysTranslate_eq_ok {s : State} {st : Bool} {a : BitVec 64} {n : Nat}
     (h : n = 0 ∨ AccOk s.regions st a n) : sysTranslate s st a n = .ok () := by
@@ -542,24 +543,24 @@ theorem sysTranslate_eq_ok {s : State} {st : Bool} {a : BitVec 64} {n : Nat}
 
 theorem Syscall.body_ok {sc : Syscall} {s : State} (h : sysPre sc s) :
     sc.body s = .ok (sysPost sc s) := by
-  cases sc with
-  | memcpy =>
+  cases sc
+  case memcpy =>
     obtain ⟨h1, h2, h3⟩ := h
     simp only [Syscall.body, h1, ite_true, memmoveBody, sysTranslate_eq_ok h2, sysTranslate_eq_ok h3]
     rfl
-  | memmove =>
+  case memmove =>
     obtain ⟨h2, h3⟩ := h
     simp only [Syscall.body, memmoveBody, sysTranslate_eq_ok h2, sysTranslate_eq_ok h3]
     rfl
-  | memset =>
+  case memset =>
     simp only [Syscall.body, sysTranslate_eq_ok h]
     rfl
-  | memcmp =>
+  case memcmp =>
     obtain ⟨h1, h2, r, hr, ha⟩ := h
     simp only [Syscall.body, sysTranslate_eq_ok h1, sysTranslate_eq_ok h2, hr, ha, ite_true]
     rfl
-  | remainingCu => rfl
-  | setReturnData => exact h.elim
+  case remainingCu => rfl
+  all_goals exact h.elim
 
 /-! ## Memory lemmas
 

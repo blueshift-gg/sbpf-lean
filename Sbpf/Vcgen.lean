@@ -147,16 +147,17 @@ def retState (s0 s : State) : State :=
     pc := f.retPc }
 
 /-- The state after a call made in state `s` returns in state `t`: `t`'s `r0..r5`,
-memory and CU, `s`'s `r6..r10`, at the next slot. -/
+memory, CU, log and syscall state (`env` too, which never changes), `s`'s `r6..r10`, at
+the next slot. -/
 def contState (s0 s t : State) : State :=
   { s0 with regs := fun r => if 6 ≤ r.val then s.regs r else t.regs r, mem := t.mem,
-            cu := t.cu, pc := s.pc + 1 }
+            cu := t.cu, pc := s.pc + 1, env := t.env, log := t.log, sys := t.sys }
 
 /-- A state at cut point `j` of the function whose entry state is `s0`: `s`'s
-registers (but `s0`'s `r10`), memory and CU. -/
+registers (but `s0`'s `r10`), memory, CU, log and syscall state (and `env`). -/
 def cutState (s0 s : State) (j : Nat) : State :=
   { s0 with regs := fun r => if r.val = 10 then s0.regs 10 else s.regs r, mem := s.mem,
-            cu := s.cu, pc := j }
+            cu := s.cu, pc := j, env := s.env, log := s.log, sys := s.sys }
 
 /-! ## The generator -/
 
@@ -258,12 +259,13 @@ structure Frame0 (sp : Spec) (s0 s : State) : Prop where
 
 theorem State.ext' {s t : State} (hr : s.regs = t.regs) (hpc : s.pc = t.pc)
     (hm : s.mem = t.mem) (hf : s.frames = t.frames) (hc : s.cu = t.cu)
-    (hg : s.regions = t.regions) (hd : s.returnData = t.returnData) : s = t := by
+    (hg : s.regions = t.regions) (hd : s.returnData = t.returnData) (he : s.env = t.env)
+    (hl : s.log = t.log) (hs : s.sys = t.sys) : s = t := by
   cases s; cases t; simp_all
 
 theorem cutState_eq {sp : Spec} {s0 t : State} (h : Frame0 sp s0 t) :
     cutState s0 t t.pc = t := by
-  refine State.ext' ?_ rfl rfl h.frames.symm rfl h.regions.symm h.returnData.symm
+  refine State.ext' ?_ rfl rfl h.frames.symm rfl h.regions.symm h.returnData.symm rfl rfl rfl
   funext r
   simp only [cutState]
   split
@@ -299,7 +301,7 @@ theorem exec_exit_pop {p : Program} {s0 s : State} {i : Insn} (hi : i.opc = 0x95
   unfold exec
   simp only [hc, hn, hf, hF]
   congr 1
-  refine State.ext' ?_ ?_ rfl ?_ rfl rfl rfl
+  refine State.ext' ?_ ?_ rfl ?_ rfl rfl rfl rfl rfl rfl
   · funext r
     unfold retState
     rw [hF]
@@ -445,7 +447,9 @@ theorem wpStep_sound (hne : s0.frames ≠ []) {P : Nat}
         simp only [hc, hn, hsys.2, ite_true, hsc]
         have hcost : ¬ ({ s with cu := s.cu - 1 } : State).cu < sc.cost { s with cu := s.cu - 1 } := by
           simp only; omega
-        simp only [stepWith, Syscall.run, hcost, ite_false, hbody, State.advance]
+        have hm : sc.isMem = true := by
+          cases sc <;> first | rfl | exact absurd hpre (by simp [sysPre])
+        simp only [stepWith, Syscall.run_of_body hm hcost hbody, State.advance]
       have hFt : Frame0 sp s0 { t with pc := t.pc + 1 } :=
         ⟨by rw [← hF.frames]; exact hkeep.frames, by rw [← hF.regions]; exact hkeep.regions,
          by rw [← hF.returnData]; exact hkeep.returnData, by rw [← hF.r10]; exact hkeep.r10,
@@ -490,7 +494,7 @@ theorem wpStep_sound (hne : s0.frames ≠ []) {P : Nat}
       have hs' : contState s0 s s' = s' := by
         refine State.ext' ?_ hpc'.symm rfl (by simp [contState, hf', hF.frames]) rfl
           (by rw [hrg']; exact hF.regions.symm)
-          (by rw [hrd']; exact hF.returnData.symm)
+          (by rw [hrd']; exact hF.returnData.symm) rfl rfl rfl
         funext r
         simp only [contState]
         split

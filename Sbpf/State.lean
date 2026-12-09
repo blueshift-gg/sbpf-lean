@@ -1,4 +1,5 @@
 import Sbpf.Decode
+import Sbpf.Env
 
 /-!
 # sBPF v3 machine state
@@ -26,7 +27,11 @@ covers §3.8 (frames), §4 (memory map) and §5 (metering).
   equals `P - D`, and the final `consume(D)` leaves the meter at `P - D`. See
   `Sbpf.step` for the argument at each point.
 * `returnData` is the transaction's return data, as set by `sol_set_return_data`
-  (note §6.8). The program id half of the pair is constant and not modelled.
+  (note §6.8); its program-id half is `sys.returnProgram`.
+* `env` is the runtime environment (program id, sysvars, …; `Sbpf/Env.lean`). It never
+  changes during a run.
+* `log` is what the transaction's log collector holds, `sys` the rest of the syscalls'
+  mutable state (`Sbpf/Env.lean`).
 -/
 
 namespace Sbpf
@@ -51,13 +56,25 @@ def stackFrameSize : Nat := 4096
 /-- `Config::max_call_depth` (note §1.3). -/
 def maxCallDepth : Nat := 64
 
+/-- The alignment of the host buffers behind the regions (`ebpf::HOST_ALIGN`,
+`AlignedMemory<16>`): every alignment a syscall checks divides it. -/
+def hostAlign : Nat := 16
+
 /-- One entry of the VM's region table: `[start, start + len)`, writable or not.
 Regions of one state must not overlap and must have distinct starts (the VM's
-`MemoryMapping::initialize` rejects overlaps, sbpf/memory_region.rs:524-535). -/
+`MemoryMapping::initialize` rejects overlaps, sbpf/memory_region.rs:524-535).
+
+`hostOff` is the host address of the region's first byte modulo `hostAlign`. Syscalls
+that translate a typed pointer check its host alignment (`check_aligned`, rt/memory.rs:
+29-43), so this is observable. It is 0 for the stack, the heap and the serialized input
+(each its own `AlignedMemory<16>` buffer: rt/mem_pool.rs, rt/serialization.rs) and for
+rodata when its file offset is a multiple of 16 (the ELF bytes are an
+`AlignedMemory<16>` and v3 rodata is borrowed from them, sbpf/elf.rs:579). -/
 structure Region where
   start : BitVec 64
   len : Nat
   writable : Bool
+  hostOff : Nat := 0
   deriving DecidableEq, Repr, Inhabited
 
 /-- A `CallFrame` (sbpf/vm.rs:241-249): the return pc, the caller's `r6..r9` and its
@@ -78,6 +95,12 @@ structure State where
   regions : List Region := []
   /-- The transaction's return data. -/
   returnData : List (BitVec 8) := []
+  /-- The runtime environment (constant). -/
+  env : Env := {}
+  /-- The log collector. -/
+  log : Log := {}
+  /-- The rest of the syscalls' mutable state. -/
+  sys : SysState := {}
 
 /-- Why a run stopped with an error. One constructor per `EbpfError` variant that a
 verified v3 program can raise in the interpreter:
@@ -90,10 +113,12 @@ verified v3 program can raise in the interpreter:
 | `divideByZero` | `DivideByZero` | `div`/`mod` by a zero register |
 | `invalidInsn` | `UnsupportedInstruction` | executing slot 2 of an `lddw` (opcode 0), or a `call imm` that is neither a known syscall (`src = 0`) nor an in-range internal call (`src = 1`) |
 | `invalidCall` | `CallOutsideTextSegment` | a `callx` target outside the text |
-| `syscall` | `SyscallError` | any syscall failure (bad memory, overlap, budget, return data too large) |
+| `syscall` | `SyscallError` | any syscall failure (bad memory, overlap, budget, return data too large, `abort`, `sol_panic_`, …) |
 | `executionOverrun` | `ExecutionOverrun` | the pc ran off the end of the text |
+| `unmodelled` | none | a registered syscall the model does not cover yet (`Sbpf.unmodelled`) |
 
-The two kinds the VM shares between causes (`invalidInsn`) are kept shared, so that
+`unmodelled` is not a VM outcome: the VM would run the syscall. A proof about a run that
+exits never meets it, and the differential test reports it as a mismatch. The two kinds the VM shares between causes (`invalidInsn`) are kept shared, so that
 faults compare one-to-one with the VM's. -/
 inductive Fault
   | cuExceeded
@@ -104,6 +129,7 @@ inductive Fault
   | invalidCall
   | syscall
   | executionOverrun
+  | unmodelled
   deriving DecidableEq, Repr, Inhabited
 
 /-- Result of one step. `exit` is `exit` at call depth 0; its state is the state

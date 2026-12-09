@@ -1,6 +1,12 @@
 import Lean.Data.Json
 import Std.Data.HashMap
 import Sbpf.Semantics
+import Sbpf.Run.Json
+import Sbpf.Run.Runtime
+import Sbpf.Run.Hash
+import Sbpf.Run.Curve
+import Sbpf.Run.Cpi
+import Sbpf.Run.Input
 
 /-!
 # `sbpf-run`: the model as a process, for the differential test
@@ -15,25 +21,33 @@ Input (all numbers are JSON integers; `hex` strings are lowercase byte strings):
 { "text_id": str, "text": hex?,      -- text is cached under text_id; send it once
   "vaddr": n?,                        -- text vaddr, default 0x100000000
   "entry": n, "cu": n, "regs": [r0, ..., r10],
-  "regions": [{"vaddr": n, "len": n, "writable": b, "data": hex}],  -- data is a
-                                      -- prefix of the region, the rest is zero
+  "regions": [{"vaddr": n, "len": n, "writable": b, "data": hex,  -- data is a
+               "host_off": n?}],      -- prefix of the region, the rest is zero;
+                                      -- host_off: `Region.hostOff`, default 0
   "check": [[addr, len], ...],        -- memory ranges to report on exit
-  "trace": b? }                       -- also print the full register trace
+  "trace": b?,                        -- also print the full register trace
+  "env": {                            -- `Sbpf.Env`, every field optional
+    "program_id": hex32?, "stack_height": n?, "log_limit": n | null?, "heap_size": n?,
+    "runtime": {...}?,                -- Sbpf/Run/Runtime.lean
+    "hash": {...}?, "curve": {...}?, "cpi": {...}?, "input": {...}? } }  -- Sbpf/Run/<Group>.lean
 ```
 
 Output:
 
 ```
 { "status": "exit" | "fault" | "fuel", "fault": str?, "cu": n,
-  "regs": [r0, ..., r10]?, "return_data": hex?, "mem": [[addr, hex], ...]?,
-  "steps": n, "trace_hash": n, "trace": [[pc, r0, ..., r10], ...]? }
+  "regs": [r0, ..., r10]?, "return_data": hex?, "return_program": hex?,
+  "mem": [[addr, hex], ...]?, "log": [hex, ...],
+  "steps": n, "trace_hash": n, "trace": [[pc, r0, ..., r10], ...]?, ... }
 ```
 
 `cu` is what the runtime would report as remaining: `State.cu` on exit, and
-`Sbpf.cuAfterFault` on a fault. `regs`, `return_data` and `mem` are only printed on
-exit. `mem` covers the `check` ranges plus every range the run wrote (8 bytes at each
-store's address, the destination of each `sol_mem{cpy,move,set}_` and 8 bytes at a
-`sol_memcmp_` result pointer), clipped to the regions and merged.
+`Sbpf.cuAfterFault` on a fault. `log` is the log collector's messages (UTF-8 bytes, in
+hex), on a fault as `Sbpf.logAfterFault` leaves them. `regs`, `return_data`,
+`return_program` and `mem` are only printed on exit. `mem` covers the `check` ranges
+plus every range the run wrote (8 bytes at each store's address, and each syscall's
+`Syscall.writes`), clipped to the regions and merged. The groups' `output` functions
+(`Sbpf/Run/<Group>.lean`) may add fields.
 
 The trace mirrors the VM's `enable_register_tracing` (sbpf/interpreter.rs:197-199):
 one entry `[r0..r10, pc]` per step that got past the meter and fetch checks, i.e. per
@@ -49,32 +63,12 @@ namespace Sbpf.Run
 
 open Lean (Json)
 
-def hexDigit (c : Char) : Option Nat :=
-  if '0' ≤ c && c ≤ '9' then some (c.toNat - '0'.toNat)
-  else if 'a' ≤ c && c ≤ 'f' then some (c.toNat - 'a'.toNat + 10)
-  else if 'A' ≤ c && c ≤ 'F' then some (c.toNat - 'A'.toNat + 10)
-  else none
-
-def ofHex (s : String) : Except String ByteArray := do
-  let cs := s.toList.toArray
-  if cs.size % 2 != 0 then throw "odd-length hex"
-  let mut out := ByteArray.emptyWithCapacity (cs.size / 2)
-  for k in [0:cs.size / 2] do
-    match hexDigit cs[2 * k]!, hexDigit cs[2 * k + 1]! with
-    | some a, some b => out := out.push (a * 16 + b).toUInt8
-    | _, _ => throw "bad hex digit"
-  return out
-
-def hexChars : Array Char := "0123456789abcdef".toList.toArray
-
-def toHex (bs : List (BitVec 8)) : String :=
-  bs.foldl (fun acc b => (acc.push hexChars[b.toNat / 16]!).push hexChars[b.toNat % 16]!) ""
-
 structure RegionInit where
   vaddr : Nat
   len : Nat
   writable : Bool
   data : ByteArray
+  hostOff : Nat := 0
 
 /-- Initial memory: region data, zero elsewhere. -/
 def initMem (rs : Array RegionInit) : Mem := fun a =>
@@ -82,9 +76,6 @@ def initMem (rs : Array RegionInit) : Mem := fun a =>
   match rs.find? (fun r => r.vaddr ≤ a && a < r.vaddr + r.data.size) with
   | some r => BitVec.ofNat 8 (r.data.get! (a - r.vaddr)).toNat
   | none => 0
-
-def getNat (j : Json) (k : String) : Except String Nat := do
-  (← j.getObjVal? k).getNat?
 
 def faultName : Fault → String
   | .cuExceeded => "cuExceeded"
@@ -95,6 +86,7 @@ def faultName : Fault → String
   | .invalidCall => "invalidCall"
   | .syscall => "syscall"
   | .executionOverrun => "executionOverrun"
+  | .unmodelled => "unmodelled"
 
 /-- Registers as an O(1) table (extensionally equal). -/
 def flatten (s : State) : State :=
@@ -105,22 +97,20 @@ def fnvPrime : UInt64 := 0x100000001b3
 
 def mix (h : UInt64) (w : Nat) : UInt64 := (h ^^^ w.toUInt64) * fnvPrime
 
-/-- The memory range (start, length) step `step p s` writes when it succeeds. -/
-def footprint (p : Program) (s : State) : Option (Nat × Nat) :=
+/-- The memory ranges (start, length) step `step p s` may write when it succeeds. -/
+def footprint (p : Program) (s : State) : List (Nat × Nat) :=
   match decode p.text s.pc with
-  | none => none
+  | none => []
   | some (i, _) =>
     match opcCls i.opc with
-    | .st | .stx => some ((s.reg i.dst + i.offSx).toNat, 8)
+    | .st | .stx => [((s.reg i.dst + i.offSx).toNat, 8)]
     | .jmp =>
       if i.opc = 0x85 && i.src.val = 0 then
         match syscallOfHash i.imm.toUInt32 with
-        | some .memcpy | some .memmove | some .memset =>
-          some ((s.reg 1).toNat, (s.reg 3).toNat)
-        | some .memcmp => some ((s.reg 4).toNat, 8)
-        | _ => none
-      else none
-    | _ => none
+        | some sc => sc.writes { s with cu := s.cu - 1 }
+        | none => []
+      else []
+    | _ => []
 
 /-- Clip ranges to the regions, sort and merge. -/
 def clipMerge (rs : List Region) (ranges : Array (Nat × Nat)) : Array (Nat × Nat) :=
@@ -158,11 +148,27 @@ def loop (p : Program) (wantTrace : Bool) : Nat → State → Nat → UInt64 →
       else (n, h, tr)
     match r with
     | .next s' =>
-      let ws := match footprint p s with
-        | some w => ws.push w
-        | none => ws
+      let ws := ws ++ (footprint p s).toArray
       loop p wantTrace fuel (flatten s') n h ws tr
     | .exit _ | .fault _ => ⟨r, s, n, h, ws, tr⟩
+
+/-- The case's `env` object (see the module doc). -/
+def parseEnv (j : Json) : Except String Env := do
+  let sub := fun (k : String) => (field? j k).getD (Json.mkObj [])
+  let logLimit ← match j.getObjVal? "log_limit" with
+    | .ok Json.null => pure none
+    | .ok v => some <$> v.getNat?
+    | .error _ => pure (some 10000)
+  return { programId := ← bytesD j "program_id" zeroKey,
+           stackHeight := ← natD j "stack_height" 1, logLimit,
+           heapSize := ← natD j "heap_size" (32 * 1024),
+           runtime := ← Runtime.parseEnv (sub "runtime"),
+           hash := ← Hash.parseEnv (sub "hash"), curve := ← Curve.parseEnv (sub "curve"),
+           cpi := ← Cpi.parseEnv (sub "cpi"), input := ← Input.parseEnv (sub "input") }
+
+/-- The groups' extra outcome fields on exit. -/
+def groupOutput (s : State) : List (String × Lean.Json) :=
+  Hash.output s ++ Curve.output s ++ Cpi.output s ++ Input.output s
 
 def runCase (texts : Std.HashMap String ByteArray) (j : Json) :
     Except String (Std.HashMap String ByteArray × Json) := do
@@ -181,7 +187,8 @@ def runCase (texts : Std.HashMap String ByteArray) (j : Json) :
   let inits ← regionsJ.mapM fun r => do
     pure ({ vaddr := ← getNat r "vaddr", len := ← getNat r "len",
             writable := ← (← r.getObjVal? "writable").getBool?,
-            data := ← ofHex (← (← r.getObjVal? "data").getStr?) } : RegionInit)
+            data := ← ofHex (← (← r.getObjVal? "data").getStr?),
+            hostOff := ← natD r "host_off" 0 } : RegionInit)
   let checkJ ← (← j.getObjVal? "check").getArr?
   let checks ← checkJ.mapM fun c => do
     let c ← c.getArr?
@@ -189,27 +196,32 @@ def runCase (texts : Std.HashMap String ByteArray) (j : Json) :
   let wantTrace := ((j.getObjVal? "trace").toOption.bind (·.getBool?.toOption)).getD false
   let p : Program := { text, vaddr := BitVec.ofNat 64 vaddr }
   let regions := inits.toList.map fun r =>
-    ({ start := BitVec.ofNat 64 r.vaddr, len := r.len, writable := r.writable } : Region)
+    ({ start := BitVec.ofNat 64 r.vaddr, len := r.len, writable := r.writable,
+       hostOff := r.hostOff } : Region)
+  let env ← parseEnv ((field? j "env").getD (Json.mkObj []))
   let s0 : State :=
     { regs := fun r => BitVec.ofNat 64 regVals[r.val]!, pc := entry, mem := initMem inits,
-      frames := [], cu, regions }
+      frames := [], cu, regions, env }
   let res := loop p wantTrace (cu + 2) s0 0 0xcbf29ce484222325 #[] #[]
   let J := fun {α} [Lean.ToJson α] (x : α) => Lean.toJson x
   let common : List (String × Json) :=
     [("steps", J res.steps), ("trace_hash", J res.hash.toNat)] ++
     (if wantTrace then [("trace", J (res.trace.map fun w => w.toArray))] else [])
+  let logJ := fun (l : Log) => ("log", Json.arr (l.msgs.toArray.map fun m => J (toHex m)))
   let out := match res.step with
     | .exit s =>
       let ranges := clipMerge s.regions (checks ++ res.writes)
       Json.mkObj ([("status", J "exit"), ("cu", J s.cu),
         ("regs", J ((List.range 11).toArray.map fun k => (s.reg (Fin.ofNat 16 k)).toNat)),
         ("return_data", J (toHex s.returnData)),
+        ("return_program", J (toHex s.sys.returnProgram)),
         ("mem", Json.arr (ranges.map fun (lo, hi) =>
-          Json.arr #[J lo, J (toHex (readBytes s.mem (BitVec.ofNat 64 lo) (hi - lo)))]))] ++ common)
+          Json.arr #[J lo, J (toHex (readBytes s.mem (BitVec.ofNat 64 lo) (hi - lo)))])),
+        logJ s.log] ++ groupOutput s ++ common)
     | .fault f =>
       Json.mkObj ([("status", J "fault"), ("fault", J (faultName f)),
-        ("cu", J (cuAfterFault p res.pre f))] ++ common)
-    | .next s => Json.mkObj ([("status", J "fuel"), ("cu", J s.cu)] ++ common)
+        ("cu", J (cuAfterFault p res.pre f)), logJ (logAfterFault p res.pre f)] ++ common)
+    | .next s => Json.mkObj ([("status", J "fuel"), ("cu", J s.cu), logJ s.log] ++ common)
   return (texts, out)
 
 partial def main : IO UInt32 := do

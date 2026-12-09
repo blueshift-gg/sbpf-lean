@@ -227,17 +227,32 @@ def run (p : Program) : Nat → State → Step
     | r => r
 
 /-- The CU meter the runtime reports after `step p s = .fault f` (note §5.4): a
-`SyscallError` keeps what the syscall charged, `(cu - 1) - cost` saturating; any other
-fault depletes the meter (`deplete_cu_meter_on_vm_failure`, rt/vm.rs:364-384). -/
+`SyscallError` keeps the meter at the syscall's failure point (`Syscall.cuAfterFail`,
+from the meter after the `call`'s own CU); any other fault depletes the meter
+(`deplete_cu_meter_on_vm_failure`, rt/vm.rs:364-384). -/
 def cuAfterFault (p : Program) (s : State) (f : Fault) : Nat :=
   match f with
   | .syscall =>
     match decode p.text s.pc with
     | some (i, _) =>
       match syscallOfHash i.imm.toUInt32 with
-      | some sc => (s.cu - 1) - sc.cost s
+      | some sc => sc.cuAfterFail { s with cu := s.cu - 1 }
       | none => 0
     | none => 0
   | _ => 0
+
+/-- The log the runtime keeps after `step p s = .fault f`: the log at a syscall's
+failure point for `SyscallError` (`Syscall.failState`), else `s`'s (no other fault
+logs). -/
+def logAfterFault (p : Program) (s : State) (f : Fault) : Log :=
+  match f with
+  | .syscall =>
+    match decode p.text s.pc with
+    | some (i, _) =>
+      match syscallOfHash i.imm.toUInt32 with
+      | some sc => ((sc.failState { s with cu := s.cu - 1 }).map (·.log)).getD s.log
+      | none => s.log
+    | none => s.log
+  | _ => s.log
 
 end Sbpf
