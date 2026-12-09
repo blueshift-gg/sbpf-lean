@@ -343,9 +343,9 @@ The interpreter does the following, in order:
    unknown hash with `src=0`, an out-of-range target with `src=1`, and any `src ∉ {0,1}`.
 
 The registry holds the 42 syscalls of §6.1. In the model (`Sbpf/Syscalls/Basic.lean`,
-`syscallOfHash`) every one of them is known; one whose model is not written yet faults
-with the model-only `Fault.unmodelled` (never a VM outcome, §6.15), so no registered
-hash is mistaken for an unknown one.
+`syscallOfHash`) every one of them is known and modelled (§6.15); the model-only
+`Fault.unmodelled` (never a VM outcome) remains for an oracle answer the model was not
+given, so no registered hash is mistaken for an unknown one.
 
 Notes:
 
@@ -657,18 +657,18 @@ heap zero), `r1 = 0x4_0000_0000`, `r2` = the instruction data's vaddr, `r10 =
 account's key, `env.heapSize`, `env.input.metas`. `cu` is the meter when the VM starts:
 `create_vm!` has already charged `Input.heapCost heapSize` (rt/vm.rs:35-46, 108-120).
 
-#### 4.5.7 Assumptions shared with CPI (group D)
+#### 4.5.7 The account model shared with CPI (group D)
 
 - `InputEnv.metas` is `accounts_metadata` (one entry per instruction account,
-  duplicates repeat their original's); the CPI syscalls' address checks should read it.
+  duplicates repeat their original's); the CPI syscalls' address checks read it (§6.18).
 - A data region is identified by `Region.account = some i` (transaction index i), its
   start is `vm_data_addr`, its reserve ends at the next region's start, and **its
-  length is the account's current data length**. After a CPI the runtime resizes the
-  caller's account and its region (`modify_memory_region_of_account` /
-  `create_memory_region_of_account`, rt/serialization.rs:23-70); the CPI model must keep
-  this invariant, zero bytes it exposes, and update `InputState.resizeDelta`.
-- During the run, an account's lamports, owner and data length live only in its header
-  fields in memory (the program's view); `Input.Instruction.accounts` is the state at
+  length is the account's current data length**. A CPI reads these regions back into the
+  accounts, and after the call resizes the caller's account and replaces its region
+  (`create_memory_region_of_account`) keeping the invariant, with zero bytes exposed by
+  later growth; it updates `InputState.resizeDelta` (§6.18 steps 7 and 10).
+- During the run, an account's lamports, owner and data length as the program sees them
+  live in its header fields in memory; `Input.Instruction.accounts` is the state at
   serialization. A callee's changes reach the caller through those fields and the data
   region, as the runtime's `update_caller_account` writes them.
 
@@ -772,8 +772,9 @@ The program result is `Ok(r0)`. `r0 != 0` maps to an `InstructionError`
 ## 6. Syscalls
 
 §6.1-§6.9 cover the six syscalls our builtins use, §6.10-§6.11 the structure shared by
-all syscalls in the model, §6.12-§6.14 the runtime syscalls (group A), and §6.15 what is
-not modelled yet.
+all syscalls in the model, §6.12-§6.14 the runtime syscalls (group A), §6.15 the coverage
+of the registry and its oracles, §6.16 hashes and program addresses (group B), §6.17
+curves and big integers (group C), and §6.18 cross-program invocation (group D).
 
 ### 6.1 Hashes
 
@@ -835,7 +836,7 @@ names by `decide`, and the difftest checks the list against the real loader
 | `sol_curve_decompress`, `sol_curve_pairing_map` | `0x080c98b0`, `0xf111a47e` | §6.17 |
 | `sol_alt_bn128_group_op`, `sol_alt_bn128_compression` | `0xae0c318b`, `0x334fd5ed` | §6.17 |
 | `sol_big_mod_exp`, `sol_poseidon` | `0x780e4c15`, `0xc4947c21` | §6.17 |
-| `sol_invoke_signed_c`, `sol_invoke_signed_rust` | `0xa22b9c85`, `0xd7449092` | §6.15 (group D) |
+| `sol_invoke_signed_c`, `sol_invoke_signed_rust` | `0xa22b9c85`, `0xd7449092` | §6.18 |
 
 ### 6.2 Cost constants
 
@@ -1251,9 +1252,8 @@ is; only the charges move it):
    (`TooManySigners`); per signer its seed slice, at most 16 seeds
    (`MaxSeedLengthExceeded`), each seed's bytes, then
    `create_program_address(seeds, caller_program_id)` (a seed above 32 bytes or an
-   ed25519 point: `BadSeeds`), signer by signer. The model's SHA-256 and curve check are
-   `Sbpf/Syscalls/Cpi/Pda.lean` (group B models the same for `sol_sha256` /
-   `sol_create_program_address`; to dedupe on merge).
+   ed25519 point: `BadSeeds`), signer by signer, with group B's
+   `Sbpf.Crypto.createProgramAddress` (§6.16).
 4. `check_authorized_program` (rt/cpi.rs:159-187): not the native loader, BPF loader,
    deprecated loader, nor the upgradeable loader except its upgrade (3), set-authority
    (4), set-authority-checked (7) and close (5) instructions; not a precompile
@@ -1303,8 +1303,10 @@ is; only the charges move it):
    `ReadonlyDataModified` and owned `ExternalAccountDataModified`; zero-filled); a
    different owner in memory (`set_owner`: owned, writable, data all zero, else
    `ModifiedProgramId`). With direct mapping no data is copied: the caller's data region
-   is the account's buffer. A length or owner change, or the callee account being
-   writable, makes the region be replaced after the call.
+   is the account's buffer, so the account's data and length at this point are its
+   region's (including growth by the access-violation handler, §4.5.4). `set_data_length`
+   updates `resize_delta` (`sys.input.resizeDelta`). A length or owner change, or the
+   callee account being writable, makes the region be replaced after the call.
 8. `process_instruction` (rt/invoke_context.rs:603-616): `push` (rt/invoke_context.rs:
    275-306, txc/transaction.rs:407-459): reentrancy (the callee program on the stack and
    not the caller: `ReentrancyNotAllowed`), the transaction's lamports must balance
@@ -1318,9 +1320,13 @@ is; only the charges move it):
    store, align 8).
 10. `update_caller_account_region` (rt/cpi.rs:1179-1233) for the flagged accounts: the
     region holding the data address is replaced by one at the same start on the
-    account's buffer, of the data's length, writable iff the caller may change the data
-    (`create_memory_region_of_account`, rt/serialization.rs:56-70); it may not reach the
-    next region (`InvalidMemoryRegion`, sbpf/memory_region.rs:961-984). Return 0.
+    account's buffer, of the data's length, with the handler payload and writable iff
+    the caller may change the data (`create_memory_region_of_account`,
+    rt/serialization.rs:56-70; a shared buffer starts host-read-only but the handler
+    unshares it, so the model calls it writable as in §4.5.3), host offset 0 for
+    non-empty data; it may not reach the next region (`InvalidMemoryRegion`,
+    sbpf/memory_region.rs:961-984). Return 0. The region's growth reserve is unchanged:
+    a later store past the new length grows the account through the handler (§4.5.4).
 
 **The callee oracle.** `process_executable_chain` of the `k`-th invocation is
 `CpiEnv.callees[k]` (`Sbpf/Env/Cpi.lean`): what the real callee saw on entry (program,
@@ -1331,26 +1337,35 @@ checks the entry against its own caller-side state, and fails as `unmodelled` (a
 mismatch in the difftest) if they differ or the entry is missing, so the caller side's
 effect on the callee is compared too. Its logs survive a failure.
 
-**Assumptions (shared with the input layout, group E).** The caller's account data
-regions map the accounts' buffers (`CpiEnv.bindings`), as `serialize_parameters` builds
-them with direct mapping; the serialized metadata (`accounts_metadata`) is an input
-(`CpiEnv.metas`). The model reads the bound regions back into the accounts at each CPI
-and writes the accounts into the replaced regions. Not modelled: the transaction
-context's access-violation handler (a store past a writable account's region grows the
-account; `Sbpf.translate` ignores region payloads), shared (copy-on-write) account
-buffers (`is_shared()` is false: accounts are not loaded from a database), and the
-instructions sysvar (`push` updates it if present). Account data buffers are taken to be
-16-aligned on the host (`Region.hostOff = 0`).
+**One account model with group E (§4.5, §4.5.7).** The caller's input is the serialized
+input of `Sbpf.Input`: the metadata the address checks compare with is `env.input.metas`,
+and a region with a payload (`Region.account = some t`) is account `t`'s data, whose
+length is the account's data length. At each CPI the model reads those regions back into
+the transaction accounts it keeps (`CpiState.accounts`; lamports and owner as the runtime
+holds them, the header fields being the program's view), so data written or grown
+through the access-violation handler before the call reaches the callee; `resize_delta`
+is `sys.input.resizeDelta`, updated by the handler, by the caller-side
+`set_data_length` and by the callee's length changes; and the replaced regions keep the
+invariant (length = data length, the bytes a later growth exposes are zero). Not
+modelled: the instructions sysvar (`push` updates it if present).
 
 **Differential test** (`conformance/src/syscalls/cpi.rs`): the callee is a real builtin
-(`Callee`, registered in the mock `InvokeContext`'s program cache) running a script of
-`BorrowedInstructionAccount` operations; it records the oracle. The data regions are
-created with the real `create_memory_region_of_account`; their final contents, lengths
-and writability are compared. Coverage: 78 classes for the C ABI and 80 for the Rust
-one (success variants, every limit, translation failure, pointer check, privilege and
-account error, push/callee/pop failure, write-back failure, and the budget classes per
-charge) through the sweep, 200 deep randomized cases in `tests/regressions/cpi/`, and
-random calls in generated programs.
+(`Callee`, registered in the mock `InvokeContext`'s program cache, and for self-invocation
+as the caller's loader) running a script of `BorrowedInstructionAccount` operations; it
+records the oracle. The caller's input is the real `serialize_parameters` of the current
+instruction (shared accounts included), mapped with the real access-violation handler;
+the model gets the same regions and metadata. A case may edit the serialized header
+fields before the program starts (what the program's own stores there would do) and,
+for the checks the real layout cannot reach (a read-only or unmapped lamports, owner or
+serialized-length field, missing metadata), override metadata entries; a region placed
+in a growth reserve reaches `InvalidMemoryRegion`. After a successful run every input
+region (start, length, writability, payload, host offset, bytes) is compared. Coverage:
+82 classes for the C ABI and 84 for the Rust one (success variants, including a shared
+account, a call after handler growth, self-invocation and a store into the reserve after
+a resize; every limit, translation failure, pointer check, privilege and account error,
+push/callee/pop failure, write-back failure, and the budget classes per charge) through
+the sweep, 200 deep randomized cases in `tests/regressions/cpi/`, and random calls in
+generated programs.
 
 ---
 
