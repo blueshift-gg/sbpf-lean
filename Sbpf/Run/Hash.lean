@@ -3,9 +3,8 @@ import Sbpf.Run.Json
 /-!
 # `sbpf-run`: the `HashEnv` part of a case's environment
 
-TODO: placeholder (`HashEnv` has no fields yet). The group that adds fields to
-`HashEnv`/`HashState` reads them here from the case's `env.hash` object and
-reports anything observable in `output`.
+`HashEnv` and `HashState` are empty (group B needs no oracle: its hashes and curve check
+are concrete), so there is nothing to read from `env.hash` and nothing to report.
 -/
 
 namespace Sbpf.Run.Hash
