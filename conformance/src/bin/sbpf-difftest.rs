@@ -7,14 +7,16 @@ use sbpf_lean_conformance::{self as conf, run};
 
 const USAGE: &str = "usage: sbpf-difftest [--regressions] [--cases N] [--seed S] [--jobs J]
                      [--require-jit] [--sbpf-run PATH] [--regressions-dir DIR]
-                     [--isa PATH] [--failures DIR]
+                     [--isa PATH] [--failures DIR] [--elf FILE]...
 
-With neither --regressions nor --cases: the regressions and 10000 generated cases.
+With neither --regressions, --cases nor --elf: the regressions and 10000 generated cases.
   --regressions        run the regression cases (conformance/tests/regressions/**/*.json)
   --cases N            generated cases (default 0 if only --regressions is given);
                        with N > 0 the coverage sweep runs first, and the run fails unless
                        the generated cases cover every (opcode, edge class) pair of the
-                       target (conformance/src/coverage.rs)
+                       target (conformance/src/coverage.rs); then N generated ELFs for the
+                       loader (conformance/src/elf_load.rs), which must reach every outcome kind
+  --elf FILE           load FILE in the model and in solana-sbpf and compare (repeatable)
   --seed S             generator seed (default 1)
   --jobs J             threads (default: available parallelism)
   --require-jit        fail unless the JIT was available and compared on every case
@@ -44,6 +46,7 @@ fn main() {
         failures: conf::package_dir().join("conformance/target/difftest-failures"),
     };
     let mut regressions_dir = conf::regressions_dir();
+    let mut elf_files: Vec<PathBuf> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || {
@@ -61,6 +64,7 @@ fn main() {
             "--regressions-dir" => regressions_dir = PathBuf::from(val()),
             "--isa" => o.isa = PathBuf::from(val()),
             "--failures" => o.failures = PathBuf::from(val()),
+            "--elf" => elf_files.push(PathBuf::from(val())),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return;
@@ -69,7 +73,7 @@ fn main() {
         }
     }
     // Neither mode given: both.
-    let both = !regressions && cases.is_none();
+    let both = !regressions && cases.is_none() && elf_files.is_empty();
     o.cases = cases.unwrap_or(if both { 10_000 } else { 0 });
     o.regressions = (regressions || both).then_some(regressions_dir);
     if !o.sbpf_run.is_file() {
@@ -79,7 +83,14 @@ fn main() {
         ));
     }
     run::banner();
+    if !elf_files.is_empty() && !regressions && cases.is_none() {
+        run::finish(run::elf_files(&o.sbpf_run, &elf_files));
+        return;
+    }
     let mut ok = run::generic(&o);
+    if !elf_files.is_empty() {
+        ok &= run::elf_files(&o.sbpf_run, &elf_files);
+    }
     ok &= run::jit_check(require_jit);
     run::finish(ok);
 }

@@ -1,5 +1,6 @@
 //! The generic difftest driver: the opcode-set check, the regression cases,
-//! and the generated phase (coverage sweep, random cases, coverage gate).
+//! and the generated phase (coverage sweep, random cases, coverage gate, and as
+//! many generated ELFs for the loader).
 //! `sbpf-difftest` is a thin CLI over it; a dependant that adds its own
 //! cases (solana-compiler-builtins' `xtask difftest --builtins`) calls
 //! `generic` and then `jit_check` around them.
@@ -9,7 +10,7 @@ use std::{
     sync::atomic::Ordering,
 };
 
-use crate::{coverage, difftest, vm};
+use crate::{coverage, difftest, elf_load, vm};
 
 /// What `generic` runs.
 pub struct Options {
@@ -94,8 +95,20 @@ pub fn generic(o: &Options) -> bool {
         if !coverage::missing(&s.coverage).is_empty() {
             ok = false;
         }
+        // The ELF loader: as many generated (mutated) ELFs, with its own gate.
+        let t = std::time::Instant::now();
+        let e = elf_load::random(&o.sbpf_run, o.cases, o.seed, o.jobs);
+        ok &= e.report(
+            &format!("ELF loader (seed {}, {:.1?})", o.seed, t.elapsed()),
+            true,
+        );
     }
     ok
+}
+
+/// Load ELF files in the model and in solana-sbpf and compare (no gate).
+pub fn elf_files(sbpf_run: &Path, paths: &[PathBuf]) -> bool {
+    elf_load::files(sbpf_run, paths).report("ELF files", false)
 }
 
 /// Report the JIT runs; with `require_jit`, fail unless the JIT was compared.

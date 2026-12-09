@@ -315,8 +315,13 @@ impl Model {
         if self.sent.insert(prog.text_id.clone()) {
             msg["text"] = json!(hexser::encode(&prog.text));
         }
+        self.request(&msg)
+    }
+
+    /// Send one line to `sbpf-run` and read its answer.
+    pub fn request(&mut self, msg: &Value) -> Result<Value, String> {
         let io = |e: std::io::Error| format!("sbpf-run: {e}");
-        serde_json::to_writer(&mut self.stdin, &msg).map_err(|e| e.to_string())?;
+        serde_json::to_writer(&mut self.stdin, msg).map_err(|e| e.to_string())?;
         self.stdin.write_all(b"\n").map_err(io)?;
         self.stdin.flush().map_err(io)?;
         let mut line = String::new();

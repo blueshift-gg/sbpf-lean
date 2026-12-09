@@ -5,6 +5,8 @@
 //!
 //! - `vm`: the reference VM and runtime;
 //! - `elf`: a minimal v3 ELF writer and reader;
+//! - `elf_load`: the ELF loader and verifier (`Sbpf.loadElf`) against
+//!   `Executable::load` + `RequisiteVerifier`;
 //! - `generate`: random programs and their memory layouts;
 //! - `coverage`: the (opcode, edge class) coverage target, its sweep and the
 //!   opcode-set check against `Sbpf/Isa.lean` and the v3 verifier;
@@ -16,6 +18,7 @@
 pub mod coverage;
 pub mod difftest;
 pub mod elf;
+pub mod elf_load;
 pub mod env;
 pub mod generate;
 pub mod run;

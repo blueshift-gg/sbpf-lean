@@ -7,13 +7,15 @@ import Sbpf.Run.Hash
 import Sbpf.Run.Curve
 import Sbpf.Run.Cpi
 import Sbpf.Run.Input
+import Sbpf.Run.Elf
 
 /-!
 # `sbpf-run`: the model as a process, for the differential test
 
 Reads one JSON case per line on stdin and prints one JSON outcome per line on stdout.
 `sbpf-difftest` (`conformance/src/difftest.rs`) is the client; it runs the same case in
-`solana-sbpf` 0.23.0 and compares.
+`solana-sbpf` 0.23.0 and compares. A line `{"elf": hex}` instead loads an ELF
+(`Sbpf/Run/Elf.lean`, compared by `conformance/src/elf_load.rs`).
 
 Input (all numbers are JSON integers; `hex` strings are lowercase byte strings):
 
@@ -232,7 +234,11 @@ partial def main : IO UInt32 := do
     if line.isEmpty then return 0
     let line := line.trimAsciiEnd.toString
     if line.isEmpty then go texts else
-    let res := do runCase texts (← Json.parse line)
+    let res := do
+      let j ← Json.parse line
+      -- `{"elf": hex}`: the loader mode (`Sbpf/Run/Elf.lean`)
+      if (j.getObjVal? "elf").toBool then return (texts, ← Elf.runCase j)
+      runCase texts j
     match res with
     | .ok (texts, out) =>
       stdout.putStrLn out.compress
