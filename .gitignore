@@ -1,0 +1,4 @@
+/.lake
+/CheckAxioms.lean
+/conformance/target
+.DS_Store

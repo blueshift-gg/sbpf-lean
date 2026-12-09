@@ -1,0 +1,13 @@
+name = "sbpf-lean"
+version = "0.1.0"
+defaultTargets = ["Sbpf", "sbpf-run"]
+
+[[lean_lib]]
+name = "Sbpf"
+# Build the tests (Sbpf.Test.*) and every other module too, not only what
+# Sbpf.lean imports.
+globs = ["Sbpf", "Sbpf.+"]
+
+[[lean_exe]]
+name = "sbpf-run"
+root = "SbpfRun"
