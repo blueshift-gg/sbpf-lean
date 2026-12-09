@@ -522,7 +522,11 @@ def updateCallee (ta : Translated) : SysM Translated := do
 
 /-- `InvokeContext::push` and `TransactionContext::push` (rt/invoke_context.rs:275-306,
 txc/transaction.rs:407-459): no reentrancy (a program already on the stack may only call
-itself), balanced lamports, room in the trace, then the nesting depth. -/
+itself), balanced lamports, room in the trace, the nesting depth, then the instructions
+sysvar if the transaction has it (`storeCurrentIndex`: owner and length checks, the
+current top-level index into its last two bytes). The top-level push already stored that
+index and a program can change neither the sysvar's owner, length nor data, so this
+write never changes the data. -/
 def push (pid : Bytes) : SysM Unit := do
   let env ← getEnv
   let stack := env.cpi.stack
@@ -532,6 +536,14 @@ def push (pid : Bytes) : SysM Unit := do
   ensure (env.cpi.traceCalled + s.sys.cpi.pushed < env.cpi.traceCapacity)
   set { s with sys := { s.sys with cpi := { s.sys.cpi with pushed := s.sys.cpi.pushed + 1 } } }
   ensure (env.stackHeight < env.cpi.stackCapacity)
+  let accts ← getAccounts
+  match accts.findIdx? (·.key == instructionsSysvarId) with
+  | none => pure ()
+  | some i =>
+    let a := accts.getD i default
+    match storeCurrentIndex a.owner a.data (env.runtime.nextTopLevel - 1) with
+    | .error _ => sysFail
+    | .ok d => if d != a.data then setAccounts (accts.set i { a with data := d })
 
 /-- The callee (`process_executable_chain`), from the oracle: check that it saw what the
 caller side computed (otherwise `unmodelled`), then replay its logs, compute units and

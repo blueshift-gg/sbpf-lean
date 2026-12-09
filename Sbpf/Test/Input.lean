@@ -86,4 +86,24 @@ def dataOf (r : Option (Except InstrErr (List Account))) : Option Bytes :=
     | .fault .accessViolation => true | _ => false
   | .error _ => false)
 
+/-! ## The instructions sysvar (note §4.5.8) -/
+
+def ixSysvar (owner : Bytes) (data : Bytes) : Account :=
+  { key := instructionsSysvarId, lamports := 1, data, owner }
+
+def withSysvar (a : Account) (top : Nat) : Instruction :=
+  { noAccounts 0 with accounts := [loader, programAcct, a], topIndex := top }
+
+-- the last two bytes become the top-level index (u16 LE); the rest is kept
+#guard (push (withSysvar (ixSysvar sysvarProgramId [9, 9, 9, 9]) 0x0102)).toOption.map
+  (·.account 2 |>.data) = some [9, 9, 2, 1]
+#guard (push (withSysvar (ixSysvar sysvarProgramId [9, 9]) 0)).toOption.map
+  (·.account 2 |>.data) = some [0, 0]
+#guard (push (withSysvar (ixSysvar sysvarProgramId [9]) 0)).toOption.isNone
+#guard match push (withSysvar (ixSysvar (key 5) [9, 9, 9]) 0) with
+  | .error e => e == .invalidAccountOwner | .ok _ => false
+-- another key is left alone
+#guard (push (withSysvar { ixSysvar (key 5) [9] with key := key 7 } 3)).toOption.map
+  (·.account 2 |>.data) = some [9]
+
 end Sbpf.Test.InputTests

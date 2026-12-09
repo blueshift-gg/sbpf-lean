@@ -129,6 +129,9 @@ pub struct InputCase {
     pub ix: Vec<(u16, bool, bool)>,
     pub data: Vec<u8>,
     pub edits: Vec<Edit>,
+    /// The instruction's index among the transaction's top-level
+    /// instructions (that many run before it).
+    pub top: u16,
 }
 
 /// The program id.
@@ -138,6 +141,16 @@ pub fn program_key() -> [u8; 32] {
 
 fn loader_key() -> [u8; 32] {
     bpf_loader_upgradeable::id().to_bytes()
+}
+
+/// The instructions sysvar's key.
+fn ix_sysvar_key() -> [u8; 32] {
+    solana_sdk_ids::sysvar::instructions::id().to_bytes()
+}
+
+/// The sysvars' owner.
+fn sysvar_owner() -> [u8; 32] {
+    solana_sdk_ids::sysvar::id().to_bytes()
 }
 
 /// The transaction's accounts: loader, program, the case's.
@@ -213,7 +226,20 @@ pub fn reference(case: &InputCase, loaders: &Loaders) -> Reference {
             (Pubkey::new_from_array(a.key), d)
         })
         .collect();
-    let mut tc = TransactionContext::new(accounts, Rent::default(), 5, 64, 1);
+    let top = case.top as usize;
+    let mut tc = TransactionContext::new(accounts, Rent::default(), 5, 64, top + 1);
+    // the top-level instructions before this one: the program, no accounts
+    for i in 0..top {
+        tc.configure_instruction_at_index(
+            i,
+            1,
+            vec![],
+            vec![u16::MAX; accts.len()],
+            std::borrow::Cow::Owned(vec![]),
+            None,
+        )
+        .expect("configure earlier");
+    }
     let mut dedup = vec![u16::MAX; accts.len()];
     for (k, (a, _, _)) in case.ix.iter().enumerate() {
         if dedup[*a as usize] == u16::MAX {
@@ -226,7 +252,7 @@ pub fn reference(case: &InputCase, loaders: &Loaders) -> Reference {
         .map(|&(i, s, w)| InstructionAccount::new(i, s, w))
         .collect();
     tc.configure_instruction_at_index(
-        0,
+        top,
         1,
         ias,
         dedup,
@@ -258,7 +284,23 @@ pub fn reference(case: &InputCase, loaders: &Loaders) -> Reference {
         SVMTransactionExecutionBudget::new_with_defaults(true),
         SVMTransactionExecutionCost::default(),
     );
-    ic.push().expect("push");
+    // every push stores the top-level index in the instructions sysvar
+    // (txc/transaction.rs:447-456), and fails as it does
+    let mut pushed = Ok(());
+    for _ in 0..top {
+        pushed = ic.push().and_then(|()| ic.pop());
+        if pushed.is_err() {
+            break;
+        }
+    }
+    if let Err(e) = pushed.and_then(|()| ic.push()) {
+        return Reference {
+            out: json!({ "push_error": format!("{e:?}") }),
+            host_offs: BTreeMap::new(),
+            metas: vec![],
+            after: vec![],
+        };
+    }
     let ser = {
         let c = ic
             .transaction_context
@@ -451,6 +493,7 @@ pub fn request(case: &InputCase, host_offs: &BTreeMap<usize, u64>) -> Value {
         "program": 1,
         "ix": case.ix.iter().map(|&(i, s, w)| json!([i, s, w])).collect::<Vec<_>>(),
         "data": hex(&case.data),
+        "top": case.top,
         "edits": case.edits.iter().map(|e| match *e {
             Edit::Store(a, w, v) => json!([a, w, v]),
             Edit::Sys(k, r) => json!({"sys": MEM_SYSCALLS[k], "args": r}),
@@ -462,6 +505,7 @@ pub fn request(case: &InputCase, host_offs: &BTreeMap<usize, u64>) -> Value {
 pub fn compare(r: &Value, m: &Value) -> Vec<String> {
     let mut d = Vec::new();
     let keys = [
+        "push_error",
         "serialize_error",
         "buffer",
         "ix_data",
@@ -543,12 +587,24 @@ pub const TARGETS: &[&str] = &[
     "syscall:fault-beyond-reserve",
     "syscall:fault-readonly-data",
     "syscall:fault-max-len",
+    "sysvar:instructions",
+    "sysvar:instructions-index",
+    "error:InvalidAccountOwner",
+    "error:AccountDataTooSmall",
 ];
 
 /// The classes the reference outcome of `case` exercised.
 pub fn classify(case: &InputCase, r: &Reference) -> BTreeSet<&'static str> {
     let mut c = BTreeSet::new();
     let out = &r.out;
+    if let Some(e) = out.get("push_error").and_then(|e| e.as_str()) {
+        for &t in TARGETS {
+            if t.strip_prefix("error:") == Some(e) {
+                c.insert(t);
+            }
+        }
+        return c;
+    }
     if out.get("serialize_error").is_some() {
         c.insert("serialize:max-accounts");
         return c;
@@ -569,6 +625,13 @@ pub fn classify(case: &InputCase, r: &Reference) -> BTreeSet<&'static str> {
             continue;
         }
         let a = &accts[i as usize];
+        if a.key == ix_sysvar_key() {
+            c.insert(if case.top > 0 {
+                "sysvar:instructions-index"
+            } else {
+                "sysvar:instructions"
+            });
+        }
         if s {
             c.insert("serialize:signer");
         }
@@ -876,12 +939,33 @@ fn random_edits(rng: &mut Rng, case: &InputCase, metas: &[[u64; 6]]) -> Vec<Edit
 /// Random case `index` of `seed`.
 pub fn random(seed: u64, index: u64, loaders: &Loaders) -> InputCase {
     let mut rng = Rng::new(seed ^ 0x1e9b_5e1a_0000_0000 ^ index.wrapping_mul(0x9e37_79b9));
-    let n = rng.below(6) as usize;
+    let mut n = rng.below(6) as usize;
     let mut accounts: Vec<Acct> = Vec::new();
     for _ in 0..n {
         let keys: Vec<[u8; 32]> = accounts.iter().map(|a| a.key).collect();
         accounts.push(random_acct(&mut rng, &keys));
     }
+    if rng.chance(1, 6) {
+        // the instructions sysvar, usually well-formed
+        let len = rng.pick(&[0usize, 1, 2, 3, 14, 34, 100]);
+        let a = Acct {
+            key: ix_sysvar_key(),
+            lamports: rng.below(1_000_000),
+            data: rng.bytes(len),
+            len,
+            owner: if rng.chance(7, 8) {
+                sysvar_owner()
+            } else {
+                key(&mut rng)
+            },
+            executable: false,
+            shared: rng.chance(1, 2),
+        };
+        let at = rng.below(n as u64 + 1) as usize;
+        accounts.insert(at, a);
+        n += 1;
+    }
+    let top = rng.pick(&[0u16, 0, 0, 1, 2, 7]);
     let nix = rng.below(8) as usize;
     let ntx = 2 + n as u64;
     let ix = (0..nix)
@@ -901,9 +985,10 @@ pub fn random(seed: u64, index: u64, loaders: &Loaders) -> InputCase {
         ix,
         data: rng.bytes(dlen),
         edits: vec![],
+        top,
     };
     let r = reference(&case, loaders);
-    if r.out.get("serialize_error").is_none() {
+    if r.out.get("serialize_error").is_none() && r.out.get("push_error").is_none() {
         case.edits = random_edits(&mut rng, &case, &r.metas);
     }
     case
@@ -939,6 +1024,7 @@ pub fn sweep_case(t: &str, loaders: &Loaders) -> InputCase {
         ix: vec![(2, true, true), (3, false, true), (4, false, false)],
         data: vec![1, 2, 3],
         edits: vec![],
+        top: 0,
     };
     let m = metas_of(&c, loaders);
     let lam = |k: usize| m[k][3];
@@ -1017,6 +1103,24 @@ pub fn sweep_case(t: &str, loaders: &Loaders) -> InputCase {
             c.edits = vec![Edit::Sys(2, [m[0][5] + MAX_LEN - 32, 1, 64, 0])];
         }
         "error:UnbalancedInstruction" => c.edits = stores(vec![(lam(0), 8, 999)]),
+        "sysvar:instructions"
+        | "sysvar:instructions-index"
+        | "error:InvalidAccountOwner"
+        | "error:AccountDataTooSmall" => {
+            let mut a = acct(0x34, 20, sysvar_owner(), true);
+            a.key = ix_sysvar_key();
+            match t {
+                "sysvar:instructions-index" => c.top = 3,
+                "error:InvalidAccountOwner" => a.owner = [9; 32],
+                "error:AccountDataTooSmall" => {
+                    a.len = 1;
+                    a.data.truncate(1);
+                }
+                _ => {}
+            }
+            c.accounts.push(a);
+            c.ix.push((5, false, false));
+        }
         _ => {}
     }
     c
@@ -1031,6 +1135,9 @@ pub struct Stats {
 }
 
 fn outcome(out: &Value) -> String {
+    if let Some(e) = out.get("push_error") {
+        return format!("push {}", e.as_str().unwrap_or("?"));
+    }
     if let Some(e) = out.get("serialize_error") {
         return format!("serialize {}", e.as_str().unwrap_or("?"));
     }

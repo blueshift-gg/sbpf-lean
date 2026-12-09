@@ -11,6 +11,8 @@ upgradeable loader (ABI v1, `serialize_parameters_for_abiv1`, rt/serialization.r
 `direct_account_pointers_in_program_input` (SIMD-0449) are all on. The note is
 `docs/sbpf-v3-semantics.md` §4.5.
 
+* `push` is what `TransactionContext::push` does to the accounts before serialization:
+  it stores the top-level index in the instructions sysvar (note §4.5.8).
 * `serialize` gives the serializer's buffer, the memory regions it produces (the buffer
   sliced around every account's data, and each account's data mapped directly), the
   accounts' metadata and the instruction data's address (`r2`).
@@ -87,6 +89,9 @@ structure Instruction where
   data : Bytes
   /-- The host placement of each transaction account's data (by index). -/
   placement : Nat → Placement := fun _ => {}
+  /-- The index of the instruction among the transaction's top-level instructions
+  (what `push` stores in the instructions sysvar). -/
+  topIndex : Nat := 0
 
 /-- The instruction's errors that serialization and deserialization can raise
 (`InstructionError`). -/
@@ -101,6 +106,8 @@ inductive InstrErr
   | maxAccountsDataAllocationsExceeded
   | modifiedProgramId
   | unbalancedInstruction
+  | invalidAccountOwner
+  | accountDataTooSmall
   deriving DecidableEq, Repr, Inhabited
 
 /-- `InstructionError`'s variant name (its `Debug` form). -/
@@ -115,6 +122,8 @@ def InstrErr.name : InstrErr → String
   | .maxAccountsDataAllocationsExceeded => "MaxAccountsDataAllocationsExceeded"
   | .modifiedProgramId => "ModifiedProgramId"
   | .unbalancedInstruction => "UnbalancedInstruction"
+  | .invalidAccountOwner => "InvalidAccountOwner"
+  | .accountDataTooSmall => "AccountDataTooSmall"
 
 namespace Instruction
 
@@ -138,6 +147,23 @@ def dupOf (k : Nat) : Option Nat :=
 def owns (owner : Bytes) : Bool := owner == ix.programKey
 
 end Instruction
+
+/-! ## The push (txc/transaction.rs:407-459) -/
+
+/-- What `TransactionContext::push` does to the transaction's accounts before the
+program is serialized: the instructions sysvar, if present, gets the instruction's
+top-level index (`storeCurrentIndex`, `Sbpf/Env/Input.lean`). Every other check of the
+push (stack depth, trace length, reentrancy) passes for a top-level instruction. The
+serializer, the program and `finish` see the pushed accounts. -/
+def push (ix : Instruction) : Except InstrErr Instruction :=
+  match ix.accounts.findIdx? (·.key == instructionsSysvarId) with
+  | none => .ok ix
+  | some i =>
+    let a := ix.account i
+    match storeCurrentIndex a.owner a.data ix.topIndex with
+    | .error .invalidAccountOwner => .error .invalidAccountOwner
+    | .error .accountDataTooSmall => .error .accountDataTooSmall
+    | .ok d => .ok { ix with accounts := ix.accounts.set i { a with data := d } }
 
 /-! ## Serialization (rt/serialization.rs:78-233, 490-610) -/
 

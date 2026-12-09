@@ -18,8 +18,9 @@ and a region may carry `"account": n` (`Region.account`, the handler payload).
 
 ## Input cases
 
-A line with an `input` object is an input case (`runInput`): the model serializes the
-instruction (`Sbpf.Input.serialize`), builds the entry state (`Sbpf.Input.initState`, heap
+A line with an `input` object is an input case (`runInput`): the model pushes the
+instruction (`Sbpf.Input.push`: the instructions sysvar), serializes it
+(`Sbpf.Input.serialize`), builds the entry state (`Sbpf.Input.initState`, heap
 size 0), applies `edits` in order until one faults (a store as `st`/`stx` run it,
 `Sbpf.storeH`, access-violation handler included; or a syscall with `r1..r4`,
 `Syscall.run`), and if none did, deserializes and checks the balance
@@ -32,6 +33,7 @@ size 0), applies `edits` in order until one faults (a store as `st`/`stx` run it
     "program": n,                                 -- the program account's index
     "ix": [[index, signer, writable], ...],       -- instruction accounts
     "data": hex,                                  -- instruction data
+    "top": n?,                                    -- its top-level index (default 0)
     "edits": [[addr, width, value]                -- a store, width 1, 2, 4 or 8
               | {"sys": name, "args": [r1, r2, r3, r4]}, ...]? } }  -- a syscall
 ```
@@ -39,7 +41,8 @@ size 0), applies `edits` in order until one faults (a store as `st`/`stx` run it
 `data_len` pads `data` with zeros to that length. Output:
 
 ```
-{ "serialize_error": str }
+{ "push_error": str }
+| { "serialize_error": str }
 | { "buffer": hex, "ix_data": n,
     "regions": [[vaddr, len, host_mutable, account | null, host_off, fnv], ...],
     "metas": [[vm_addr, original_data_len, key, lamports, owner, data], ...],
@@ -147,7 +150,10 @@ def runInput (j : Json) : Except String Json := do
   let ix : Instruction :=
     { accounts := accts.map (·.1), program := ← getNat i "program", ixAccounts,
       data := ← bytesOfHex (← (← i.getObjVal? "data").getStr?),
-      placement := fun k => placements.getD k {} }
+      placement := fun k => placements.getD k {}, topIndex := ← natD i "top" 0 }
+  let ix ← match push ix with
+    | .error e => return Json.mkObj [("push_error", J e.name)]
+    | .ok ix => pure ix
   match serialize ix with
   | .error e => return Json.mkObj [("serialize_error", J e.name)]
   | .ok ser =>
