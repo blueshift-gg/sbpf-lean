@@ -315,8 +315,24 @@ impl Model {
         if self.sent.insert(prog.text_id.clone()) {
             msg["text"] = json!(hexser::encode(&prog.text));
         }
+        // The curve oracle (`crate::syscalls::curve::answer_misses`): answer the
+        // queries the model could not, and run again until it has every answer.
+        let mut v = self.exchange(&msg)?;
+        for _ in 0..64 {
+            let answers = crate::syscalls::curve::answer_misses(&v);
+            if answers.is_empty() {
+                break;
+            }
+            crate::syscalls::curve::add_answers(&mut msg["env"]["curve"], answers);
+            v = self.exchange(&msg)?;
+        }
+        Ok(v)
+    }
+
+    /// Send one case and read the outcome.
+    fn exchange(&mut self, msg: &Value) -> Result<Value, String> {
         let io = |e: std::io::Error| format!("sbpf-run: {e}");
-        serde_json::to_writer(&mut self.stdin, &msg).map_err(|e| e.to_string())?;
+        serde_json::to_writer(&mut self.stdin, msg).map_err(|e| e.to_string())?;
         self.stdin.write_all(b"\n").map_err(io)?;
         self.stdin.flush().map_err(io)?;
         let mut line = String::new();
