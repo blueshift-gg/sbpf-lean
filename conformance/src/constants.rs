@@ -47,21 +47,25 @@ pub fn declared(src: &str) -> Vec<String> {
 }
 
 /// The source directory of the locked crate `name` (`cargo metadata` of this
-/// crate).
+/// crate: offline first, then with network access, for a fresh machine whose
+/// registry cache lacks some locked package, e.g. one only another platform
+/// uses).
 fn crate_dir(name: &str) -> Result<PathBuf, String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-    let out = Command::new(cargo)
-        .args([
-            "metadata",
-            "--format-version",
-            "1",
-            "--offline",
-            "--manifest-path",
-        ])
-        .arg(&manifest)
-        .output()
-        .map_err(|e| format!("cargo metadata: {e}"))?;
+    let metadata = |offline: bool| {
+        let mut c = Command::new(&cargo);
+        c.args(["metadata", "--format-version", "1", "--manifest-path"])
+            .arg(&manifest);
+        if offline {
+            c.arg("--offline");
+        }
+        c.output().map_err(|e| format!("cargo metadata: {e}"))
+    };
+    let mut out = metadata(true)?;
+    if !out.status.success() {
+        out = metadata(false)?;
+    }
     if !out.status.success() {
         return Err(format!(
             "cargo metadata: {}",
