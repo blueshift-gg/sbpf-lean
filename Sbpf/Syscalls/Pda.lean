@@ -1,4 +1,5 @@
 import Sbpf.Syscalls.Hash
+import Sbpf.Syscalls.Curve.Field
 
 /-!
 # The program-derived-address syscalls (group B)
@@ -24,15 +25,7 @@ def p25519 : Nat := 2 ^ 255 - 19
 /-- `d = -121665/121666 mod p` (`constants::EDWARDS_D`). -/
 def edwardsD : Nat := 37095705934669439343138083508754565189542113879843219016388785533085940283555
 
-/-- `b ^ e mod m` by square-and-multiply over the `fuel` low bits of `e`. -/
-def powMod (b e m : Nat) : Nat :=
-  go (Nat.log2 e + 1) (b % m) e 1
-where
-  go : Nat → Nat → Nat → Nat → Nat
-    | 0, _, _, acc => acc
-    | fuel + 1, b, e, acc =>
-      if e = 0 then acc
-      else go fuel (b * b % m) (e / 2) (if e % 2 = 1 then acc * b % m else acc)
+-- `powMod` is the curve models' (`Sbpf/Syscalls/Curve/Field.lean`).
 
 /-- `CompressedEdwardsY(bytes).decompress().is_some()` (edwards.rs:194-220,
 field.rs:243-289). `FieldElement::from_bytes` ignores bit 255 (the sign bit) and does

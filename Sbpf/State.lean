@@ -99,7 +99,8 @@ structure State where
   frames : List Frame
   /-- Compute units left (`P - D`, see the module doc). -/
   cu : Nat
-  /-- The region table (constant except for account growth, `Sbpf.accountGrow`). -/
+  /-- The region table (constant except for account growth, `Sbpf.accountGrow`, and the
+  caller's account data regions a CPI replaces, `Sbpf/Syscalls/Cpi.lean`). -/
   regions : List Region := []
   /-- The transaction's return data. -/
   returnData : List (BitVec 8) := []
