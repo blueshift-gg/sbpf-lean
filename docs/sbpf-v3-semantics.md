@@ -828,8 +828,8 @@ names by `decide`, and the difftest checks the list against the real loader
 | `sol_get_epoch_rewards_sysvar` | `0xfdba2b3b` | §6.14 |
 | `sol_get_sysvar` | `0x13c1b505` | §6.14 |
 | `sol_get_epoch_stake` | `0x5be92f4a` | §6.14 |
-| `sol_sha256`, `sol_keccak256`, `sol_blake3`, `sol_sha512` | `0x11f49d86`, `0xd7793abb`, `0x174c5122`, `0x9229cdcc` | §6.15 (group B) |
-| `sol_create_program_address`, `sol_try_find_program_address` | `0x9377323c`, `0x48504a38` | §6.15 (group B) |
+| `sol_sha256`, `sol_keccak256`, `sol_blake3`, `sol_sha512` | `0x11f49d86`, `0xd7793abb`, `0x174c5122`, `0x9229cdcc` | §6.16 |
+| `sol_create_program_address`, `sol_try_find_program_address` | `0x9377323c`, `0x48504a38` | §6.16 |
 | `sol_secp256k1_recover` | `0x17e40350` | §6.17 |
 | `sol_curve_validate_point`, `sol_curve_group_op`, `sol_curve_multiscalar_mul` | `0xaa2607ca`, `0xdd1c41a6`, `0x60a40880` | §6.17 |
 | `sol_curve_decompress`, `sol_curve_pairing_map` | `0x080c98b0`, `0xf111a47e` | §6.17 |
@@ -1062,19 +1062,86 @@ address (load), return its stake (0 if unknown). Both come from the
 ### 6.15 Not modelled yet
 
 The model of each remaining syscall is `SyscallImpl.unmodelled` in its group's file
-(`Sbpf/Syscalls/Hash.lean`, `Pda.lean`, `Curve.lean`, `Cpi.lean`): it fails with the
+(`Sbpf/Syscalls/Curve.lean`, `Cpi.lean`): it fails with the
 model-only `Fault.unmodelled`. Proofs about runs that exit never meet it; the
 difftest's generator never calls these syscalls.
 
 | Group | File | Syscalls |
 |---|---|---|
-| B | `Hash.lean` | `sol_sha256`, `sol_keccak256`, `sol_blake3`, `sol_sha512` |
-| B | `Pda.lean` | `sol_create_program_address`, `sol_try_find_program_address` |
-| C | `Curve.lean` | none: modelled, §6.17 (the bn254 pairing product, BLS12-381 and Poseidon through an oracle) |
 | D | `Cpi.lean` | `sol_invoke_signed_c`, `sol_invoke_signed_rust` |
 
 Group E (the program input, §4.5) adds no syscall; it gives `translate_mut!`'s touch
 the access-violation handler (§4.5.4).
+
+### 6.16 Hashes and program-derived addresses (sys/lib.rs; `Sbpf/Syscalls/Hash.lean`, `Sbpf/Syscalls/Pda.lean`)
+
+The four hash functions and the ed25519 curve check are implemented **concretely** in
+Lean (`Sbpf.Crypto`), not supplied by the environment (`HashEnv` is empty); the
+difftest compares their output with the Rust crates on every call, and
+`Sbpf/Test/Hash.lean` pins NIST/Keccak/BLAKE3 vectors (including multi-chunk BLAKE3
+trees and inputs around Keccak's 136-byte rate) and the program addresses of
+solana-syscalls' `test_create_program_address`.
+
+| Syscall | Hasher (off-chain crate) | Output |
+|---|---|---|
+| `sol_sha256` | `sha2::Sha256` (solana-sha256-hasher 3.1.0) | 32 |
+| `sol_keccak256` | `sha3::Keccak256` (solana-keccak-hasher 3.1.0): **original Keccak padding** `0x01 … 0x80` (`0x81` for one byte), rate 136, not SHA3-256 | 32 |
+| `sol_blake3` | `blake3::Hasher::new()` (solana-blake3-hasher 3.1.0, blake3 1.8.5): unkeyed, default 32-byte output, full chunk tree (1024-byte chunks, left subtree = largest power of two of chunks below the count) | 32 |
+| `sol_sha512` | `sha2::Sha512` (solana-sha512-hasher 1.0.1) | 64 (`Hash512`) |
+
+**`SyscallHash<H>(vals, n, result)`** (2717-2788), the same for all four, with
+`sha256_base_cost = 85`, `sha256_byte_cost = 1`, `sha256_max_slices = 20 000` and
+`mem_op_base_cost = 10` for every hasher (lib.rs:193-299; rt/execution_budget.rs:79,
+211-214, 233):
+
+1. `n > 20 000`: log (`ic_msg!`, no `Program log: ` prefix)
+   `<Name> Hashing <n> sequences in one syscall is over the limit 20000`
+   (`Name` = `Sha256`, `Keccak256`, `Blake3`, `Sha512`) and fail (`TooManySlices`),
+   **charging nothing**.
+2. Charge 85.
+3. `translate_mut!` the result `&mut [u8; out]` (store, align 1): an early check, so a
+   bad result pointer fails before any slice is charged.
+4. If `n > 0`: translate the `VmSlice<u8>` array (16 bytes each, align 8, load). For
+   each slice **in order**: translate it (load; empty: never), **then** charge
+   `max(10, len / 2)` (saturating), then absorb it. The digest is that of the
+   concatenation.
+5. `translate_mut!` the result again, write the digest, `r0 = 0`.
+
+The result may overlap the inputs (nothing checks it; the digest is computed before
+the write).
+
+**Program addresses.** `create_program_address(seeds, pid)` (solana-address 2.7.0
+src/syscalls.rs:392-423, the off-chain branch): more than 16 seeds or a seed over 32
+bytes is `MaxSeedLengthExceeded`; otherwise `h = sha256(seed₀ ‖ … ‖ pid ‖
+"ProgramDerivedAddress")`, and `h` on the curve is `InvalidSeeds`, else `h` is the
+address. "On the curve" is `CompressedEdwardsY(h).decompress().is_some()`
+(solana-address src/lib.rs:188-199; curve25519-dalek 4.1.3 edwards.rs:194-220,
+field.rs:243-289): `y` = the low 255 bits of `h` (little-endian; bit 255, the sign bit,
+is ignored) **taken mod p** (`p = 2²⁵⁵ - 19`; a non-canonical `y ≥ p` is accepted),
+`u = y² - 1`, `v = d·y² + 1`, `r = u·v³·(u·v⁷)^((p-5)/8)`, `check = v·r²`; valid iff
+`check = u` or `check = -u` (i.e. `u/v` is a square, 0 included). dalek 4 does not
+reject `x = 0` with the sign bit set. About half of all digests are on the curve.
+
+**`translate_and_check_program_address_inputs`** (795-818): translate the seed array
+(`VmSlice<u8>`, 16 bytes, align 8, load; empty: never); `n > 16`: fail (`BadSeeds`,
+after that translation); for each seed in order: `len > 32` fails (`BadSeeds`) before
+its translation (load); then the 32-byte program id (load, align 1).
+
+**`sol_create_program_address(seeds, n, pid, address)`** (820-857): charge 1500;
+the inputs; no address (on the curve): `r0 = 1`, nothing written or translated;
+otherwise `translate_mut!` `&mut [u8; 32]` at `address`, write, `r0 = 0`.
+
+**`sol_try_find_program_address(seeds, n, pid, address, bump)`** (859-910): charge
+1500; the inputs; then `for _ in 0..255` with the bump starting at 255: derive with the
+bump appended as one more seed (`[bump]`); if valid, `translate_mut!` `&mut u8` at
+`bump` and `&mut [u8; 32]` at `address` (touch both, translate both, `CopyOverlapping`
+if they overlap), write the bump byte and the address, `r0 = 0`; otherwise
+`bump -= 1` (saturating) and charge 1500 **after every failed try, the last one
+included**. After 255 failures (bumps 255…1; 0 is never tried) `r0 = 1`. With 16
+seeds the appended bump makes 17, every try fails with `MaxSeedLengthExceeded`, which
+the loop treats as a failed try: the call charges `256 · 1500 = 384 000` and returns 1
+without translating the outputs. Every failure is a `SyscallError` with the meter
+after the charges so far.
 
 ### 6.17 Curves and big integers (sys/lib.rs:911-2700; `Sbpf/Syscalls/Curve.lean`, `Sbpf/Syscalls/Curve/*.lean`)
 
