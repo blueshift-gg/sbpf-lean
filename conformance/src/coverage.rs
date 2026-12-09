@@ -1,6 +1,7 @@
 //! The coverage target of `difftest`: every sBPF v3 opcode, each with the
-//! edge classes where a model bug would hide, plus the six modelled syscalls
-//! and the run-level outcomes (CU exhaustion, running off the end).
+//! edge classes where a model bug would hide, plus every modelled syscall
+//! (`crate::syscalls`, one module per syscall group) and the run-level
+//! outcomes (CU exhaustion, running off the end).
 //!
 //! A *pair* is `(row, class)`: a row is an opcode, a syscall or the run, and
 //! a class is a named situation of that row (see `targets`). `classify`
@@ -25,8 +26,9 @@
 //! To add a class: add its name to the row's list in `targets`, emit it in
 //! `classify` (from the step's operands and the VM's outcome), and give
 //! `sweep` a constructor for it (`alu_case`, `jump_case`, `mem_case`,
-//! `call_case`, `sys_case` or `run_case`). `sbpf-difftest` then fails until
-//! all three agree.
+//! `call_case` or `run_case`). For a syscall the three live in its group's
+//! module (`Group::classes`, `Group::classify`, `Group::sweep`, see
+//! `crate::syscalls`). `sbpf-difftest` then fails until all three agree.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -43,10 +45,9 @@ use solana_sbpf::{
 use crate::{
     difftest::{Case, Prog, Reference},
     elf::TEXT_VADDR,
-    generate::{
-        self, ins, Asm, Item, Rng, Target, STACK_TOP_FRAME, SYS_MEMCMP, SYS_MEMCPY, SYS_MEMMOVE,
-        SYS_MEMSET, SYS_REMAINING, SYS_RETURN_DATA,
-    },
+    env::Env,
+    generate::{self, ins, Asm, Item, Rng, Target, STACK_TOP_FRAME},
+    syscalls::{self, err_kind, Call, Mem, Outcome, RunState, SweepCtx},
     vm::{Loaders, RegionSpec},
 };
 
@@ -167,21 +168,11 @@ pub const OPCODES: &[(u8, &str)] = &[
     (0x95, "exit"),
 ];
 
-/// The modelled syscalls (Sbpf/Syscalls.lean), by hash.
-pub const SYSCALLS: &[(u32, &str)] = &[
-    (SYS_MEMCPY, "sol_memcpy_"),
-    (SYS_MEMMOVE, "sol_memmove_"),
-    (SYS_MEMSET, "sol_memset_"),
-    (SYS_MEMCMP, "sol_memcmp_"),
-    (SYS_REMAINING, "sol_remaining_compute_units"),
-    (SYS_RETURN_DATA, "sol_set_return_data"),
-];
-
 /// What a class belongs to.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub enum Row {
     Op(u8),
-    /// A modelled syscall, by hash.
+    /// A modelled syscall, by hash (`syscalls::GROUPS`).
     Sys(u32),
     /// The run as a whole.
     Run,
@@ -191,7 +182,7 @@ impl std::fmt::Display for Row {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
             Row::Op(o) => write!(f, "{o:#04x} {}", mnemonic(o).unwrap_or("?")),
-            Row::Sys(h) => write!(f, "{}", syscall_name(h).unwrap_or("?")),
+            Row::Sys(h) => write!(f, "{}", syscalls::name(h).unwrap_or("?")),
             Row::Run => write!(f, "run"),
         }
     }
@@ -201,10 +192,6 @@ pub type Pair = (Row, &'static str);
 
 pub fn mnemonic(opc: u8) -> Option<&'static str> {
     OPCODES.iter().find(|o| o.0 == opc).map(|o| o.1)
-}
-
-fn syscall_name(h: u32) -> Option<&'static str> {
-    SYSCALLS.iter().find(|s| s.0 == h).map(|s| s.1)
 }
 
 fn is_imm_form(opc: u8) -> bool {
@@ -339,41 +326,6 @@ fn op_classes(opc: u8) -> Vec<&'static str> {
     c
 }
 
-fn sys_classes(h: u32) -> Vec<&'static str> {
-    let mut c: Vec<&'static str> = match h {
-        SYS_MEMCPY => vec![
-            "ok",
-            "len-0",
-            "overlap",
-            "dst-oob",
-            "src-oob",
-            "dst-read-only",
-        ],
-        SYS_MEMMOVE => vec![
-            "ok",
-            "overlapping",
-            "len-0",
-            "dst-oob",
-            "src-oob",
-            "dst-read-only",
-        ],
-        SYS_MEMSET => vec!["ok", "len-0", "oob", "read-only"],
-        SYS_MEMCMP => vec![
-            "equal",
-            "less",
-            "greater",
-            "len-0",
-            "oob",
-            "result-misaligned",
-            "result-read-only",
-        ],
-        SYS_REMAINING => vec!["ok"],
-        _ => vec!["ok", "len-0", "len-max", "too-long", "oob"],
-    };
-    c.extend(["exact-budget", "over-budget"]);
-    c
-}
-
 const RUN_CLASSES: &[&str] = &["cu-exhausted", "exit-at-zero-cu", "execution-overrun"];
 
 /// The coverage target, in report order.
@@ -382,8 +334,9 @@ pub fn targets() -> Vec<Pair> {
     for &(o, _) in OPCODES {
         t.extend(op_classes(o).into_iter().map(|c| (Row::Op(o), c)));
     }
-    for &(h, _) in SYSCALLS {
-        t.extend(sys_classes(h).into_iter().map(|c| (Row::Sys(h), c)));
+    for h in syscalls::modelled() {
+        let g = syscalls::group(h).unwrap();
+        t.extend((g.classes)(h).into_iter().map(|c| (Row::Sys(h), c)));
     }
     t.extend(RUN_CLASSES.iter().map(|&c| (Row::Run, c)));
     t
@@ -607,144 +560,13 @@ fn jump_operand_classes(opc: u8, imm: i32, d: u64, x: u64) -> Vec<&'static str> 
 /* Classification of a reference run.                                       */
 /* ------------------------------------------------------------------------ */
 
+use syscalls::region_of;
+
 /// `(start, len, writable)` of every region of a case, rodata first.
 fn spans(prog: &Prog, case: &Case) -> Vec<(u64, u64, bool)> {
     std::iter::once((0, prog.rodata.len() as u64, false))
         .chain(case.regions.iter().map(|r| (r.vaddr, r.len, r.writable)))
         .collect()
-}
-
-/// The region `find_region` picks for `addr` (greatest start `<= addr`).
-fn region_of(spans: &[(u64, u64, bool)], addr: u64) -> Option<(u64, u64, bool)> {
-    spans
-        .iter()
-        .filter(|s| s.0 <= addr && s.1 > 0)
-        .max_by_key(|s| s.0)
-        .copied()
-}
-
-/// Does `[addr, addr + n)` lie in one region?
-fn fits(spans: &[(u64, u64, bool)], addr: u64, n: u64) -> Option<(u64, u64, bool)> {
-    region_of(spans, addr).filter(|r| (addr - r.0).checked_add(n).is_some_and(|e| e <= r.1))
-}
-
-/// Syscall classes of one call. `cu` is the meter after the `call`'s own CU,
-/// `faulted` whether the call failed, `cmp` the `sol_memcmp_` result when
-/// it was read back.
-fn sys_step_classes(
-    h: u32,
-    regs: &[u64],
-    sp: &[(u64, u64, bool)],
-    cu: u64,
-    faulted: bool,
-    cmp: Option<i32>,
-) -> Vec<&'static str> {
-    let mut c = Vec::new();
-    let cost = sys_cost(h, regs);
-    if cu < cost {
-        if faulted {
-            c.push("over-budget");
-        }
-        return c;
-    }
-    if cu == cost && !faulted {
-        c.push("exact-budget");
-    }
-    let (r1, r2, r3, r4) = (regs[1], regs[2], regs[3], regs[4]);
-    let writable = |a: u64, n: u64| fits(sp, a, n).is_some_and(|r| r.2);
-    match h {
-        SYS_MEMCPY | SYS_MEMMOVE => {
-            let n = r3;
-            let overlap = if r1 < r2 { r2 - r1 < n } else { r1 - r2 < n };
-            let k = if n == 0 {
-                (!faulted).then_some("len-0")
-            } else if h == SYS_MEMCPY && overlap {
-                faulted.then_some("overlap")
-            } else if fits(sp, r1, n).is_none() {
-                faulted.then_some("dst-oob")
-            } else if !writable(r1, n) {
-                faulted.then_some("dst-read-only")
-            } else if fits(sp, r2, n).is_none() {
-                faulted.then_some("src-oob")
-            } else if faulted {
-                None
-            } else if overlap {
-                Some("overlapping")
-            } else {
-                Some("ok")
-            };
-            c.extend(k);
-        }
-        SYS_MEMSET => {
-            let n = r3;
-            c.extend(if n == 0 {
-                (!faulted).then_some("len-0")
-            } else if fits(sp, r1, n).is_none() {
-                faulted.then_some("oob")
-            } else if !writable(r1, n) {
-                faulted.then_some("read-only")
-            } else {
-                (!faulted).then_some("ok")
-            });
-        }
-        SYS_MEMCMP => {
-            let n = r3;
-            let k = if n > 0 && (fits(sp, r1, n).is_none() || fits(sp, r2, n).is_none()) {
-                faulted.then_some("oob")
-            } else if let Some(r) = fits(sp, r4, 4) {
-                if !r.2 {
-                    faulted.then_some("result-read-only")
-                } else if (r4 - r.0) % 4 != 0 {
-                    faulted.then_some("result-misaligned")
-                } else if faulted {
-                    None
-                } else if n == 0 {
-                    Some("len-0")
-                } else {
-                    match cmp {
-                        Some(0) => Some("equal"),
-                        Some(v) if v < 0 => Some("less"),
-                        Some(_) => Some("greater"),
-                        None => None,
-                    }
-                }
-            } else {
-                None
-            };
-            c.extend(k);
-        }
-        SYS_REMAINING => {
-            if !faulted {
-                c.push("ok");
-            }
-        }
-        _ => {
-            let n = r2;
-            c.extend(if n > 1024 {
-                faulted.then_some("too-long")
-            } else if n == 0 {
-                (!faulted).then_some("len-0")
-            } else if fits(sp, r1, n).is_none() {
-                faulted.then_some("oob")
-            } else if faulted {
-                None
-            } else if n == 1024 {
-                Some("len-max")
-            } else {
-                Some("ok")
-            });
-        }
-    }
-    c
-}
-
-/// The CU cost of a modelled syscall (Sbpf/Syscalls.lean, `Syscall.cost`).
-fn sys_cost(h: u32, regs: &[u64]) -> u64 {
-    match h {
-        SYS_REMAINING => 100,
-        SYS_RETURN_DATA => regs[2] / 250 + 100,
-        _ => (regs[3] / 250).max(10),
-    }
 }
 
 /// The pairs a reference run exercised (whether or not they are in the
@@ -777,7 +599,15 @@ pub fn classify(prog: &Prog, case: &Case, r: &Reference) -> BTreeSet<Pair> {
     let opc_at = |t: u64| text.get(8 * t as usize).copied();
     let trace = &r.run.trace;
     let mut frames: Vec<[u64; 4]> = Vec::new();
-    let mut cu = case.cu;
+    // The meter (`None` once unknown), whether memory may differ from the
+    // initial contents, and the state syscall classes carry across calls.
+    let mut cu = Some(case.cu);
+    let mut dirty = false;
+    let mut st = RunState::new();
+    let mem = Mem {
+        rodata: &prog.rodata,
+        regions: &case.regions,
+    };
     for (k, e) in trace.iter().enumerate() {
         let pc = e[11];
         let Some(b) = text.get(8 * pc as usize..8 * pc as usize + 8) else {
@@ -793,7 +623,10 @@ pub fn classify(prog: &Prog, case: &Case, r: &Reference) -> BTreeSet<Pair> {
             None
         };
         let reg = |i: usize| e.get(i).copied().unwrap_or(0);
-        cu = cu.saturating_sub(1);
+        cu = cu.map(|c| c.saturating_sub(1));
+        if matches!(opc & 7, 2 | 3) {
+            dirty = true;
+        }
         if mnemonic(opc).is_none() {
             continue;
         }
@@ -881,24 +714,42 @@ pub fn classify(prog: &Prog, case: &Case, r: &Reference) -> BTreeSet<Pair> {
             _ => match opc {
                 0x85 => {
                     if src == 0 {
-                        if let Some(&(h, _)) = SYSCALLS.iter().find(|s| s.0 == imm as u32) {
+                        let h = imm as u32;
+                        if let Some(g) = syscalls::group(h) {
                             let faulted = matches!(fault, Some(EbpfError::SyscallError(_)));
+                            let outcome = if faulted {
+                                Outcome::Fail(fault.and_then(err_kind).unwrap())
+                            } else {
+                                Outcome::Ok(next.map(|n| n[0]))
+                            };
+                            let call = Call {
+                                h,
+                                args: [e[1], e[2], e[3], e[4], e[5]],
+                                spans: &sp,
+                                cu,
+                                outcome,
+                                mem: (!dirty).then_some(mem),
+                                env: &case.env,
+                                prog,
+                                case,
+                                trace: &trace[k..],
+                            };
+                            let charges = (g.charges)(&call);
                             if done || faulted {
-                                // `ldxw r0, [r4]` right after: the memcmp result.
-                                let cmp = (opc_at(pc + 1) == Some(0x61)
-                                    && text.get(8 * (pc + 1) as usize + 1) == Some(&0x40)
-                                    && text
-                                        .get(8 * (pc + 1) as usize + 2..8 * (pc + 1) as usize + 4)
-                                        == Some(&[0, 0]))
-                                .then(|| trace.get(k + 2).map(|n| n[0] as u32 as i32))
-                                .flatten();
-                                add(
-                                    Row::Sys(h),
-                                    &sys_step_classes(h, &e[..], &sp, cu, faulted, cmp),
-                                );
+                                if let Some(ch) = &charges {
+                                    add(Row::Sys(h), &syscalls::budget_classes(&call, ch));
+                                }
+                                add(Row::Sys(h), &(g.classify)(&call, &mut st));
                             }
-                            let cost = sys_cost(h, &e[..]);
-                            cu = cu.saturating_sub(cost);
+                            cu = match (cu, charges) {
+                                (Some(c), Some(ch)) => {
+                                    Some(ch.iter().fold(c, |c, (_, a)| c.saturating_sub(*a)))
+                                }
+                                _ => None,
+                            };
+                            if !syscalls::NON_WRITING.contains(&h) {
+                                dirty = true;
+                            }
                         } else if matches!(fault, Some(EbpfError::UnsupportedInstruction)) {
                             add(row, &["unknown-syscall"]);
                         }
@@ -1089,9 +940,9 @@ pub fn check_opcode_set(isa_path: &Path, loaders: &Loaders) -> Result<usize, Str
 /* The sweep: one directed case per target pair.                            */
 /* ------------------------------------------------------------------------ */
 
-const INPUT_LEN: u64 = 64;
+pub(crate) const INPUT_LEN: u64 = 64;
 const RO_LEN: u64 = 32;
-const HEAP_LEN: u64 = 64;
+pub(crate) const HEAP_LEN: u64 = 64;
 const STACK_LEN: u64 = 8192;
 const RODATA_LEN: usize = 16;
 
@@ -1128,8 +979,8 @@ fn sweep_layout(rng: &mut Rng) -> (Vec<u8>, Vec<RegionSpec>) {
     (rodata, regions)
 }
 
-const RO_START: u64 = MM_INPUT_START + INPUT_LEN;
-const HEAP_END: u64 = MM_HEAP_START + HEAP_LEN;
+pub(crate) const RO_START: u64 = MM_INPUT_START + INPUT_LEN;
+pub(crate) const HEAP_END: u64 = MM_HEAP_START + HEAP_LEN;
 
 /// A sweep case under construction.
 struct Sweep {
@@ -1144,10 +995,6 @@ impl Sweep {
             asm: Asm::default(),
             cu: None,
         }
-    }
-    /// Instructions so far (each `lddw` is one step).
-    fn steps(&self) -> u64 {
-        self.asm.items.len() as u64
     }
 }
 
@@ -1434,123 +1281,6 @@ fn call_case(
     Ok(())
 }
 
-/// `[s1, s2)` offsets into input and heap whose first differing byte
-/// orders as `want` (`None`: equal), from the initial contents.
-fn memcmp_args(
-    rng: &mut Rng,
-    regions: &[RegionSpec],
-    want: std::cmp::Ordering,
-) -> Option<(u64, u64, u64)> {
-    let byte = |vaddr: u64| -> u8 {
-        regions
-            .iter()
-            .find(|r| vaddr >= r.vaddr && vaddr < r.vaddr + r.len)
-            .map_or(0, |r| {
-                r.data.get((vaddr - r.vaddr) as usize).copied().unwrap_or(0)
-            })
-    };
-    for _ in 0..10_000 {
-        let n = 1 + rng.below(16);
-        let s1 = MM_INPUT_START + rng.below(INPUT_LEN - n);
-        let s2 = if want == std::cmp::Ordering::Equal {
-            s1
-        } else {
-            MM_HEAP_START + rng.below(HEAP_LEN - n)
-        };
-        let o = (0..n)
-            .map(|i| byte(s1 + i).cmp(&byte(s2 + i)))
-            .find(|o| o.is_ne())
-            .unwrap_or(std::cmp::Ordering::Equal);
-        if o == want {
-            return Some((s1, s2, n));
-        }
-    }
-    None
-}
-
-fn sys_case(
-    rng: &mut Rng,
-    s: &mut Sweep,
-    regions: &[RegionSpec],
-    h: u32,
-    class: &str,
-) -> Result<(), String> {
-    let stack_slot = STACK_TOP_FRAME - 4 * (1 + rng.below(8));
-    let small = 1 + rng.below(32);
-    let bogus = rng.pick(&[0u64, 0xdead, u64::MAX]);
-    let budget = matches!(class, "exact-budget" | "over-budget");
-    let c = if budget { "ok" } else { class };
-    // r1..r4
-    let args: [u64; 4] = match (h, c) {
-        (SYS_MEMCPY | SYS_MEMMOVE, "ok") => [MM_INPUT_START, MM_HEAP_START, small, 0],
-        (SYS_MEMCPY | SYS_MEMMOVE, "len-0") => [bogus, bogus, 0, 0],
-        (SYS_MEMCPY, "overlap") | (SYS_MEMMOVE, "overlapping") => {
-            let d = MM_INPUT_START + 16;
-            [
-                d,
-                d + rng.pick(&[0u64, 1, 4, 15]) - rng.pick(&[0u64, 8]),
-                16,
-                0,
-            ]
-        }
-        (SYS_MEMCPY | SYS_MEMMOVE, "dst-oob") => [HEAP_END - 4, MM_INPUT_START, 16, 0],
-        (SYS_MEMCPY | SYS_MEMMOVE, "src-oob") => [MM_INPUT_START, HEAP_END - 4, 16, 0],
-        (SYS_MEMCPY | SYS_MEMMOVE, "dst-read-only") => [RO_START, MM_INPUT_START, 8, 0],
-        (SYS_MEMSET, "ok") => [MM_INPUT_START, rng.next(), small, 0],
-        (SYS_MEMSET, "len-0") => [bogus, rng.next(), 0, 0],
-        (SYS_MEMSET, "oob") => [HEAP_END - 4, rng.next(), 16, 0],
-        (SYS_MEMSET, "read-only") => [rng.pick(&[RO_START, 0]), rng.next(), 8, 0],
-        (SYS_MEMCMP, "ok" | "equal" | "less" | "greater") => {
-            let want = match c {
-                "less" => std::cmp::Ordering::Less,
-                "greater" => std::cmp::Ordering::Greater,
-                _ => std::cmp::Ordering::Equal,
-            };
-            let (s1, s2, n) = memcmp_args(rng, regions, want).ok_or("no memcmp operands found")?;
-            [s1, s2, n, stack_slot]
-        }
-        (SYS_MEMCMP, "len-0") => [bogus, bogus, 0, stack_slot],
-        (SYS_MEMCMP, "oob") => [HEAP_END - 4, MM_INPUT_START, 16, stack_slot],
-        (SYS_MEMCMP, "result-misaligned") => [
-            MM_INPUT_START,
-            MM_HEAP_START,
-            8,
-            MM_INPUT_START + 32 + 1 + rng.below(3),
-        ],
-        (SYS_MEMCMP, "result-read-only") => [MM_INPUT_START, MM_HEAP_START, 8, RO_START],
-        (SYS_REMAINING, "ok") => [0; 4],
-        (SYS_RETURN_DATA, "ok") => [MM_INPUT_START, small, 0, 0],
-        (SYS_RETURN_DATA, "len-0") => [bogus, 0, 0, 0],
-        (SYS_RETURN_DATA, "len-max") => [MM_STACK_START, 1024, 0, 0],
-        (SYS_RETURN_DATA, "too-long") => [MM_STACK_START, rng.pick(&[1025, 4096]), 0, 0],
-        (SYS_RETURN_DATA, "oob") => [HEAP_END - 4, 16, 0, 0],
-        (_, c) => {
-            return Err(format!(
-                "no constructor for {} {c}",
-                syscall_name(h).unwrap_or("?")
-            ))
-        }
-    };
-    for (k, v) in args.iter().enumerate() {
-        s.asm.lddw(1 + k as u8, *v);
-    }
-    let before = s.steps();
-    s.asm.syscall(h);
-    if h == SYS_MEMCMP {
-        s.asm.i(ins(0x61, 0, 4, 0, 0));
-    }
-    s.asm.exit();
-    let mut regs = [0u64; 11];
-    regs[1..5].copy_from_slice(&args);
-    let cost = sys_cost(h, &regs);
-    s.cu = match class {
-        "exact-budget" => Some(before + 1 + cost),
-        "over-budget" => Some(before + cost),
-        _ => None,
-    };
-    Ok(())
-}
-
 fn run_case(s: &mut Sweep, class: &str) -> Result<(), String> {
     for k in 0..5 {
         s.asm.i(ins(0x07, 0, 0, 0, k));
@@ -1583,6 +1313,31 @@ pub fn sweep(seed: u64, k: u64, loaders: &Loaders) -> Result<Case, String> {
     let mut rng = Rng::new(seed ^ k.wrapping_mul(0xa076_1d64_78bd_642f) ^ 0x0515_7ee9);
     rng.next();
     let (rodata, regions) = sweep_layout(&mut rng);
+    if let Row::Sys(h) = row {
+        let g = syscalls::group(h).ok_or("sweep: not a modelled syscall")?;
+        let mut ctx = SweepCtx {
+            rng: &mut rng,
+            asm: Asm::default(),
+            rodata,
+            regions,
+            env: Env::default(),
+            cu: None,
+            loaders,
+        };
+        (g.sweep)(&mut ctx, h, class)?;
+        let SweepCtx {
+            asm,
+            rodata,
+            regions,
+            env,
+            cu,
+            ..
+        } = ctx;
+        let text = asm.assemble(&mut rng);
+        return Ok(sweep_case(
+            seed, k, row, class, text, rodata, regions, cu, env,
+        ));
+    }
     let mut s = Sweep::new();
     match row {
         Row::Op(o) if is_alu(o) => alu_case(&mut rng, &mut s, o, class)?,
@@ -1597,23 +1352,49 @@ pub fn sweep(seed: u64, k: u64, loaders: &Loaders) -> Result<Case, String> {
             s.asm.exit();
         }
         Row::Op(o) => call_case(&mut rng, &mut s, loaders, o, class)?,
-        Row::Sys(h) => sys_case(&mut rng, &mut s, &regions, h, class)?,
+        Row::Sys(_) => unreachable!(),
         Row::Run => run_case(&mut s, class)?,
     }
     let text = s.asm.assemble(&mut rng);
+    Ok(sweep_case(
+        seed,
+        k,
+        row,
+        class,
+        text,
+        rodata,
+        regions,
+        s.cu,
+        Env::default(),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sweep_case(
+    seed: u64,
+    k: u64,
+    row: Row,
+    class: &str,
+    text: Vec<u8>,
+    rodata: Vec<u8>,
+    regions: Vec<RegionSpec>,
+    cu: Option<u64>,
+    env: Env,
+) -> Case {
     let mut regs = [0u64; 11];
     regs[10] = STACK_TOP_FRAME;
-    Ok(Case {
+    Case {
         name: format!("s{seed}-sweep{k}"),
         note: format!("sweep {row} {class}"),
         text,
         rodata,
         entry: 0,
-        cu: s.cu.unwrap_or(10_000),
+        cu: cu.unwrap_or(10_000),
         regs,
         regions,
         full_mem: true,
-    })
+        env,
+    }
 }
 
 #[cfg(test)]
@@ -1625,6 +1406,14 @@ mod tests {
         let t = targets();
         let set: BTreeSet<Pair> = t.iter().copied().collect();
         assert_eq!(set.len(), t.len());
+    }
+
+    #[test]
+    fn syscall_registry_matches_loader() {
+        assert_eq!(
+            syscalls::registry_matches(&crate::vm::loaders()).unwrap(),
+            42
+        );
     }
 
     #[test]

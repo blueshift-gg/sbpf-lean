@@ -63,6 +63,16 @@ pub fn opcode_set(isa: &Path) -> bool {
 /// everything passed.
 pub fn generic(o: &Options) -> bool {
     let mut ok = opcode_set(&o.isa);
+    match crate::syscalls::registry_matches(&vm::loaders()) {
+        Ok(n) => println!(
+            "syscall registry: {n} syscalls, conformance/src/syscalls/mod.rs and the loader agree; modelled: {}",
+            crate::syscalls::modelled().len()
+        ),
+        Err(e) => {
+            println!("syscall registry: MISMATCH\n  {}", e.replace('\n', "\n  "));
+            ok = false;
+        }
+    }
     if let Some(dir) = &o.regressions {
         let s = difftest::regressions(&o.sbpf_run, dir);
         ok &= s.report("regressions");

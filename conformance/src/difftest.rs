@@ -51,7 +51,9 @@ use serde_json::{json, Value};
 
 use crate::{
     coverage::{self, Pair},
-    elf, generate,
+    elf,
+    env::Env,
+    generate,
     vm::{self, Exe, Loaders, Mode, RegionSpec, VmRun},
 };
 
@@ -99,6 +101,9 @@ pub struct Case {
     /// Compare every region byte (else the changed bytes and the model's writes).
     #[serde(default = "yes")]
     pub full_mem: bool,
+    /// The runtime environment (`crate::env`).
+    #[serde(default, skip_serializing_if = "Env::is_default")]
+    pub env: Env,
 }
 
 /// A loaded program: one ELF under both loaders.
@@ -165,22 +170,25 @@ fn same_outcome(a: &VmRun, b: &VmRun) -> bool {
         && a.remaining == b.remaining
         && a.return_data == b.return_data
         && a.mem == b.mem
+        && a.logs == b.logs
 }
 
 pub fn reference(prog: &Prog, case: &Case) -> Reference {
-    let exact = vm::run(
+    let exact = vm::run_env(
         &prog.exact,
         &case.regions,
         &case.regs,
         case.cu,
         Mode::Interpreted,
+        &case.env,
     );
-    let traced = vm::run(
+    let traced = vm::run_env(
         &prog.traced,
         &case.regions,
         &case.regs,
         case.cu,
         Mode::Interpreted,
+        &case.env,
     );
     let mut problems = Vec::new();
     if !same_outcome(&exact, &traced) {
@@ -194,7 +202,14 @@ pub fn reference(prog: &Prog, case: &Case) -> Reference {
     let jit_tolerated = None;
     #[cfg(target_arch = "x86_64")]
     let jit_tolerated = {
-        let jit = vm::run(&prog.exact, &case.regions, &case.regs, case.cu, Mode::Jit);
+        let jit = vm::run_env(
+            &prog.exact,
+            &case.regions,
+            &case.regs,
+            case.cu,
+            Mode::Jit,
+            &case.env,
+        );
         JIT_RUNS.fetch_add(1, Ordering::Relaxed);
         let (si, sj) = (status(&exact), status(&jit));
         // A failed run's memory and return data are discarded by the runtime,
@@ -278,6 +293,7 @@ impl Model {
             "regions": regions,
             "check": check.iter().map(|(a, n)| json!([a, n])).collect::<Vec<_>>(),
             "trace": trace,
+            "env": vm::model_env(&case.env),
         });
         if self.sent.insert(prog.text_id.clone()) {
             msg["text"] = json!(hexser::encode(&prog.text));
@@ -368,6 +384,30 @@ pub fn compare(prog: &Prog, case: &Case, r: &Reference, m: &Value) -> Vec<String
             r.run.remaining
         ));
     }
+    let mlogs: Vec<String> = m["log"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let vlogs: Vec<String> = r.run.logs.iter().map(|l| hexser::encode(l)).collect();
+    if mlogs != vlogs {
+        let show = |ls: &[String]| {
+            ls.iter()
+                .map(|l| {
+                    String::from_utf8_lossy(&hexser::decode(l).unwrap_or_default()).into_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        d.push(format!(
+            "log: model {:?}, vm {:?}",
+            show(&mlogs),
+            show(&vlogs)
+        ));
+    }
     if num(m, "steps") != Some(r.steps) || num(m, "trace_hash") != Some(r.trace_hash) {
         d.push(format!(
             "trace: model {:?} steps, vm {} steps (or hashes differ)",
@@ -401,6 +441,13 @@ pub fn compare(prog: &Prog, case: &Case, r: &Reference, m: &Value) -> Vec<String
             d.push(format!(
                 "return data: model {rd}, vm {}",
                 hexser::encode(&r.run.return_data)
+            ));
+        }
+        let rp = m["return_program"].as_str().unwrap_or("");
+        if rp != hexser::encode(&r.run.return_program) {
+            d.push(format!(
+                "return program: model {rp}, vm {}",
+                hexser::encode(&r.run.return_program)
             ));
         }
         let mut covered = BTreeSet::new();
@@ -622,15 +669,17 @@ pub fn generate(seed: u64, index: u64, loaders: &Loaders) -> Result<(Case, &'sta
         regs: g.regs,
         regions: g.layout.regions,
         full_mem: true,
+        env: g.env,
     };
     let probe = if generate::probes(seed, index) {
         let prog = case_prog(&case, loaders)?;
-        let run = vm::run(
+        let run = vm::run_env(
             &prog.exact,
             &case.regions,
             &case.regs,
             GEN_MAX_CU,
             Mode::Interpreted,
+            &case.env,
         );
         let consumed = GEN_MAX_CU - run.remaining_raw;
         // An endless loop: keep the budget small.

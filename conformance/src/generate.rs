@@ -530,7 +530,7 @@ fn mem_op(rng: &mut Rng, a: &mut Asm, lay: &Layout) {
     };
 }
 
-fn mem_len(rng: &mut Rng) -> u64 {
+pub fn mem_len(rng: &mut Rng) -> u64 {
     match rng.below(8) {
         0 => 0,
         1 => rng.pick(&[1, 2, 7, 8, 9, 16]),
@@ -546,83 +546,19 @@ fn mem_len(rng: &mut Rng) -> u64 {
     }
 }
 
+/// A random syscall call: a group (`crate::syscalls::GROUPS`) with random
+/// calls, the memory group half the time.
 fn syscall_op(rng: &mut Rng, a: &mut Asm, lay: &Layout) {
-    match rng.below(7) {
-        0 | 1 => {
-            let n = mem_len(rng);
-            let dst = ptr(rng, lay, n.min(64));
-            let src = if rng.chance(1, 4) {
-                dst.wrapping_add(rng.below(2 * n.min(16) + 1))
-                    .wrapping_sub(n.min(16))
-            } else {
-                ptr(rng, lay, n.min(64))
-            };
-            a.lddw(1, dst);
-            a.lddw(2, src);
-            a.set(3, n);
-            a.syscall(if rng.chance(1, 2) {
-                SYS_MEMCPY
-            } else {
-                SYS_MEMMOVE
-            });
-        }
-        2 => {
-            let n = mem_len(rng);
-            a.lddw(1, ptr(rng, lay, n.min(64)));
-            a.set(2, val64(rng));
-            a.set(3, n);
-            a.syscall(SYS_MEMSET);
-        }
-        3 => {
-            let n = mem_len(rng);
-            let s1 = ptr(rng, lay, n.min(64));
-            let s2 = if rng.chance(1, 4) {
-                s1
-            } else {
-                ptr(rng, lay, n.min(64))
-            };
-            let res = match rng.below(3) {
-                0 => STACK_TOP_FRAME - 4 * (1 + rng.below(8)),
-                // anywhere in a writable region: the alignment rule is
-                // relative to the region's start
-                1 => {
-                    let mut w: Vec<_> = lay
-                        .spans()
-                        .into_iter()
-                        .filter(|s| s.2 && s.1 >= 4)
-                        .collect();
-                    let odd: Vec<_> = w.iter().copied().filter(|s| s.0 % 4 != 0).collect();
-                    if !odd.is_empty() && rng.chance(2, 3) {
-                        w = odd;
-                    }
-                    let (start, len, _) = w[rng.below(w.len() as u64) as usize];
-                    start + rng.below(len - 3)
-                }
-                _ => ptr(rng, lay, 4),
-            };
-            a.lddw(1, s1);
-            a.lddw(2, s2);
-            a.set(3, n);
-            a.lddw(4, res);
-            a.syscall(SYS_MEMCMP);
-        }
-        4 | 5 => {
-            a.syscall(SYS_REMAINING);
-            if rng.chance(1, 2) {
-                a.i(ins(0xbf, 6 + rng.below(4) as u8, 0, 0, 0));
-            }
-        }
-        _ => {
-            let n = match rng.below(4) {
-                0 => rng.pick(&[0, 1, 8, 1023, 1024, 1025]),
-                1 => mem_len(rng),
-                _ => rng.below(40),
-            };
-            a.lddw(1, ptr(rng, lay, n.min(64)));
-            a.set(2, n);
-            a.syscall(SYS_RETURN_DATA);
-        }
-    }
+    let groups: Vec<_> = crate::syscalls::GROUPS
+        .iter()
+        .filter_map(|g| g.random)
+        .collect();
+    let f = if rng.chance(1, 2) {
+        groups[0]
+    } else {
+        groups[rng.below(groups.len() as u64) as usize]
+    };
+    f(rng, a, lay)
 }
 
 /// A random call: internal, `callx`, or a bad one.
@@ -932,6 +868,7 @@ fn regs(rng: &mut Rng, lay: &Layout) -> [u64; 11] {
 
 pub struct Gen {
     pub kind: &'static str,
+    pub env: crate::env::Env,
     pub text: Vec<u8>,
     pub layout: Layout,
     pub regs: [u64; 11],
@@ -1004,8 +941,14 @@ pub fn program(seed: u64, index: u64, loaders: &Loaders) -> Gen {
     }
     let text = a.assemble(&mut rng);
     let regs = regs(&mut rng, &lay);
+    let env = if matches!(kind, "syscall" | "random") && rng.chance(1, 2) {
+        crate::env::random(&mut rng)
+    } else {
+        crate::env::Env::default()
+    };
     Gen {
         kind,
+        env,
         text,
         layout: lay,
         regs,

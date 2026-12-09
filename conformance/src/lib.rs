@@ -16,8 +16,10 @@
 pub mod coverage;
 pub mod difftest;
 pub mod elf;
+pub mod env;
 pub mod generate;
 pub mod run;
+pub mod syscalls;
 pub mod vm;
 
 use std::path::{Path, PathBuf};

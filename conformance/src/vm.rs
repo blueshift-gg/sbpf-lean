@@ -12,15 +12,20 @@
 //!   `Executable::load` and `RequisiteVerifier`, and on x86_64 through
 //!   `jit_compile`, like `ProgramCacheEntry::load`
 //!   (solana-program-runtime-4.3.0/src/program_cache_entry.rs:207-232).
-//! - The syscalls run their real bodies against a real `InvokeContext` (the
-//!   runtime's `dev-context-only-utils` mock, with a `bpf_loader_upgradeable`
-//!   program account so that `get_check_aligned()` is true as under Mollusk).
-//!   Their CU costs come from the real `SVMTransactionExecutionCost`.
+//! - The syscalls run their real bodies against a real `InvokeContext`,
+//!   built as the runtime's `dev-context-only-utils` mock builds it, with a
+//!   `bpf_loader_upgradeable` program account so that `get_check_aligned()`
+//!   is true as under Mollusk, and with the case's environment
+//!   (`crate::env`: sysvar cache, epoch stakes, log collector limit,
+//!   allocator, instruction trace). Their CU costs come from the real
+//!   `SVMTransactionExecutionCost`. `model_env` tells the model what the
+//!   runtime made of the environment.
 //! - The memory mapping is built here the way `set_memory_context` and
 //!   `configure_program_regions` build it (rt/vm.rs:71-180): the ELF's rodata
 //!   region first, then the case's regions, with the transaction context's
-//!   access-violation handler. Host buffers are `AlignedMemory<16>` like the
-//!   runtime's stack, heap and input buffers.
+//!   access-violation handler, and a `BpfAllocator` of the heap size. Host
+//!   buffers are `AlignedMemory<16>` like the runtime's stack, heap and
+//!   input buffers.
 //! - After the run, `deplete_cu_meter_on_vm_failure` is applied as rt/vm.rs:364-384
 //!   does: any error other than `SyscallError` consumes the remaining CUs.
 //!
@@ -32,11 +37,22 @@
 
 use std::sync::Arc;
 
+use serde_json::{json, Value};
 use solana_account::AccountSharedData;
 use solana_program_runtime::{
-    execution_budget::SVMTransactionExecutionBudget, invoke_context::InvokeContext,
-    serialization::serialize_parameters, with_mock_invoke_context_with_feature_set,
+    __private::{Hash, Rent, TransactionContext},
+    execution_budget::{SVMTransactionExecutionBudget, SVMTransactionExecutionCost},
+    invoke_context::{BpfAllocator, EnvironmentConfig, InvokeContext},
+    loaded_programs::{ProgramCacheForTxBatch, ProgramRuntimeEnvironments},
+    memory_context::MemoryContext,
+    serialization::serialize_parameters,
+    sysvar_cache::SysvarCache,
 };
+use solana_svm_callback::InvokeContextCallback;
+use solana_svm_log_collector::LogCollector;
+use solana_transaction_context::instruction_accounts::InstructionAccount;
+
+use crate::env::{Env, Ix, Tx};
 use solana_pubkey::Pubkey;
 use solana_sbpf::{
     aligned_memory::AlignedMemory,
@@ -128,6 +144,10 @@ pub enum Mode {
 
 pub struct VmRun {
     pub result: Result<u64, EbpfError>,
+    /// The log collector's messages.
+    pub logs: Vec<Vec<u8>>,
+    /// The program-id half of the return data.
+    pub return_program: [u8; 32],
     /// The meter as the runtime reports it (after depletion on failure).
     pub remaining: u64,
     /// The meter before depletion.
@@ -138,33 +158,185 @@ pub struct VmRun {
     pub trace: Vec<[u64; 12]>,
 }
 
-/// The `InvokeContext` setup shared by `run` and `serialize_input`: a
-/// transaction with the loader and the program account, and one top-level
-/// instruction (program index 1, no accounts, `data`) pushed.
-macro_rules! with_context {
-    ($invoke_context:ident, $data:expr) => {
+/// Stakes for `sol_get_epoch_stake` (`InvokeContextCallback`).
+struct Stakes {
+    total: u64,
+    votes: Vec<([u8; 32], u64)>,
+}
+
+impl InvokeContextCallback for Stakes {
+    fn get_epoch_stake(&self) -> u64 {
+        self.total
+    }
+    fn get_epoch_stake_for_vote_account(&self, a: &Pubkey) -> u64 {
+        self.votes
+            .iter()
+            .find(|(k, _)| k == &a.to_bytes())
+            .map_or(0, |(_, v)| *v)
+    }
+}
+
+fn sysvar_id(name: &str) -> Pubkey {
+    use solana_sdk_ids::sysvar;
+    match name {
+        "clock" => sysvar::clock::ID,
+        "epoch_schedule" => sysvar::epoch_schedule::ID,
+        "epoch_rewards" => sysvar::epoch_rewards::ID,
+        "rent" => sysvar::rent::ID,
+        "slot_hashes" => sysvar::slot_hashes::ID,
+        "stake_history" => sysvar::stake_history::ID,
+        _ => sysvar::last_restart_slot::ID,
+    }
+}
+
+/// The sysvar cache of `env`, filled as the bank fills it
+/// (`fill_missing_entries`, which keeps only data that deserializes).
+fn sysvar_cache(env: &Env) -> SysvarCache {
+    let mut cache = SysvarCache::default();
+    cache.fill_missing_entries(|key, set| {
+        for (name, data) in &env.sysvars {
+            if sysvar_id(name) == *key {
+                set(&data.0);
+            }
+        }
+    });
+    cache
+}
+
+fn instruction_accounts(ix: &Ix) -> Vec<InstructionAccount> {
+    ix.accounts
+        .iter()
+        .map(|&(i, s, w)| InstructionAccount::new(i, s, w))
+        .collect()
+}
+
+/// Execute a CPI (configure, push, its own CPIs, pop).
+fn run_cpi(ic: &mut Ctx2, ix: &Ix) -> Result<(), String> {
+    ic.transaction_context
+        .configure_next_cpi_for_tests(ix.program, instruction_accounts(ix), ix.data.clone())
+        .map_err(|e| format!("configure cpi: {e:?}"))?;
+    ic.push().map_err(|e| format!("push cpi: {e:?}"))?;
+    for c in &ix.cpis {
+        run_cpi(ic, c)?;
+    }
+    ic.pop().map_err(|e| format!("pop cpi: {e:?}"))
+}
+
+type Ctx2<'a, 'b> = InvokeContext<'a, 'b>;
+
+/// Build the instruction trace of `tx` and push the current instruction.
+fn setup_tx(ic: &mut Ctx2, tx: &Tx) -> Result<(), String> {
+    let top = |ic: &mut Ctx2, ix: &Ix| -> Result<(), String> {
+        ic.transaction_context
+            .configure_top_level_instruction_for_tests(
+                ix.program,
+                instruction_accounts(ix),
+                ix.data.clone(),
+            )
+            .map_err(|e| format!("configure: {e:?}"))?;
+        ic.push().map_err(|e| format!("push: {e:?}"))
+    };
+    for ix in &tx.before {
+        top(ic, ix)?;
+        for c in &ix.cpis {
+            run_cpi(ic, c)?;
+        }
+        ic.pop().map_err(|e| format!("pop: {e:?}"))?;
+    }
+    let current = Ix {
+        program: 1,
+        ..tx.current.clone()
+    };
+    if tx.stack.is_empty() {
+        return top(ic, &current);
+    }
+    for (k, level) in tx.stack.iter().enumerate() {
+        if k == 0 {
+            top(ic, &level.ix)?;
+        } else {
+            ic.transaction_context
+                .configure_next_cpi_for_tests(
+                    level.ix.program,
+                    instruction_accounts(&level.ix),
+                    level.ix.data.clone(),
+                )
+                .map_err(|e| format!("configure level: {e:?}"))?;
+            ic.push().map_err(|e| format!("push level: {e:?}"))?;
+        }
+        for d in &level.done {
+            run_cpi(ic, d)?;
+        }
+    }
+    ic.transaction_context
+        .configure_next_cpi_for_tests(1, instruction_accounts(&current), current.data.clone())
+        .map_err(|e| format!("configure current: {e:?}"))?;
+    ic.push().map_err(|e| format!("push current: {e:?}"))
+}
+
+/// The `InvokeContext` of a case: `with_mock_invoke_context_with_feature_set!`
+/// (rt/invoke_context.rs:853-913) with the environment `$env` (see
+/// `crate::env`): a transaction with the loader, the program and the extra
+/// accounts, the trace of `$env.tx` built and the current instruction pushed
+/// (with instruction data `$data` when the transaction has no current data).
+macro_rules! with_env {
+    ($invoke_context:ident, $log_collector:ident, $sysvar_cache:ident, $env:expr, $data:expr) => {
+        let env: &Env = $env;
         let feature_set = SVMFeatureSet::all_enabled();
-        let feature_set = &feature_set;
+        let compute_budget = SVMTransactionExecutionBudget::new_with_defaults(
+            feature_set.raise_cpi_nesting_limit_to_8,
+        );
+        let $sysvar_cache = sysvar_cache(env);
+        let stakes = Stakes {
+            total: env.epoch_stake,
+            votes: env.vote_stakes.clone(),
+        };
         let loader_key = bpf_loader_upgradeable::id();
-        let program_key = Pubkey::new_from_array(PROGRAM_ID);
-        let accounts: Vec<(Pubkey, AccountSharedData)> = vec![
+        let mut accounts: Vec<(Pubkey, AccountSharedData)> = vec![
             (
                 loader_key,
                 AccountSharedData::new(0, 0, &native_loader::id()),
             ),
-            (program_key, AccountSharedData::new(0, 0, &loader_key)),
+            (
+                Pubkey::new_from_array(env.program_id),
+                AccountSharedData::new(0, 0, &loader_key),
+            ),
         ];
-        with_mock_invoke_context_with_feature_set!(
-            $invoke_context,
-            transaction_context,
-            feature_set,
-            accounts
+        for k in &env.tx.accounts {
+            accounts.push((Pubkey::new_from_array(*k), AccountSharedData::default()));
+        }
+        let n_top = env.tx.before.len() + 1 + env.tx.after;
+        let mut transaction_context = TransactionContext::new(
+            accounts,
+            Rent::default(),
+            compute_budget.max_instruction_stack_depth,
+            compute_budget.max_instruction_trace_length,
+            n_top,
         );
-        $invoke_context
-            .transaction_context
-            .configure_top_level_instruction_for_tests(1, vec![], $data)
-            .unwrap();
-        $invoke_context.push().unwrap();
+        let program_runtime_environments = ProgramRuntimeEnvironments::mock();
+        let environment_config = EnvironmentConfig::new(
+            Hash::default(),
+            0,
+            false,
+            &stakes,
+            &feature_set,
+            &program_runtime_environments,
+            &$sysvar_cache,
+        );
+        let mut program_cache_for_tx_batch = ProgramCacheForTxBatch::default();
+        let $log_collector = LogCollector::new_ref_with_limit(env.log_limit.map(|l| l as usize));
+        let mut $invoke_context = InvokeContext::new(
+            &mut transaction_context,
+            &mut program_cache_for_tx_batch,
+            environment_config,
+            Some($log_collector.clone()),
+            compute_budget,
+            SVMTransactionExecutionCost::default(),
+        );
+        let mut tx = env.tx.clone();
+        if tx.current.data.is_empty() {
+            tx.current.data = $data;
+        }
+        setup_tx(&mut $invoke_context, &tx).expect("transaction setup");
     };
 }
 
@@ -172,7 +344,13 @@ macro_rules! with_context {
 /// `data` (`serialize_parameters`, rt/serialization.rs, with Mollusk's
 /// features), and the instruction-data address it passes in `r2`.
 pub fn serialize_input(data: &[u8]) -> (Vec<RegionSpec>, u64) {
-    with_context!(invoke_context, data.to_vec());
+    with_env!(
+        invoke_context,
+        log_collector,
+        _cache,
+        &Env::default(),
+        data.to_vec()
+    );
     let fs = SVMFeatureSet::all_enabled();
     let ic = invoke_context
         .transaction_context
@@ -200,11 +378,76 @@ pub fn serialize_input(data: &[u8]) -> (Vec<RegionSpec>, u64) {
         })
         .collect();
     drop(mem);
+    drop(log_collector);
     (specs, offset as u64)
 }
 
-/// Run `exe` from its entry with `regs` and a meter of `cu`.
+/// What the model is told about `env` (`env` of `sbpf-run`'s input,
+/// Sbpf/Main.lean, Sbpf/Run/Runtime.lean): what the runtime made of it.
+pub fn model_env(env: &Env) -> Value {
+    with_env!(invoke_context, log_collector, sysvar_cache, env, vec![]);
+    let tc = &invoke_context.transaction_context;
+    let hex = |b: &[u8]| crate::difftest::hexser::encode(b);
+    let mut sysvars = serde_json::Map::new();
+    for name in crate::env::SYSVARS {
+        if let Some(b) = sysvar_cache.sysvar_id_to_buffer(&sysvar_id(name)) {
+            sysvars.insert(name.to_string(), json!(hex(b)));
+        }
+    }
+    let mut trace = Vec::new();
+    for i in 0..tc.get_instruction_trace_length() {
+        let c = tc.get_instruction_context_at_index_in_trace(i).unwrap();
+        let accounts: Vec<Value> = (0..c.get_number_of_instruction_accounts())
+            .map(|j| {
+                json!([
+                    hex(&c.get_key_of_instruction_account(j).unwrap().to_bytes()),
+                    c.is_instruction_account_signer(j).unwrap(),
+                    c.is_instruction_account_writable(j).unwrap()
+                ])
+            })
+            .collect();
+        trace.push(json!({
+            "height": c.get_stack_height(),
+            "caller": c.get_index_of_caller(),
+            "program": hex(&c.get_program_key().unwrap().to_bytes()),
+            "data": hex(c.get_instruction_data()),
+            "accounts": accounts,
+        }));
+    }
+    let current = tc.get_current_instruction_context().unwrap();
+    let out = json!({
+        "program_id": hex(&env.program_id),
+        "stack_height": invoke_context.get_stack_height(),
+        "log_limit": env.log_limit,
+        "runtime": {
+            "sysvars": sysvars,
+            "epoch_stake": env.epoch_stake,
+            "vote_stakes": env.vote_stakes.iter().map(|(k, v)| json!([hex(k), v])).collect::<Vec<_>>(),
+            "trace": trace,
+            "current_caller": current.get_index_of_caller(),
+            "next_top_level": tc.next_top_level_instruction_index(),
+            "cpis": tc.number_of_cpis_in_trace(),
+        },
+    });
+    drop(log_collector);
+    out
+}
+
+/// Run `exe` from its entry with `regs` and a meter of `cu`, in the default
+/// environment.
 pub fn run(exe: &Exe, regions: &[RegionSpec], regs: &[u64; 11], cu: u64, mode: Mode) -> VmRun {
+    run_env(exe, regions, regs, cu, mode, &Env::default())
+}
+
+/// Run `exe` from its entry with `regs` and a meter of `cu` in `env`.
+pub fn run_env(
+    exe: &Exe,
+    regions: &[RegionSpec],
+    regs: &[u64; 11],
+    cu: u64,
+    mode: Mode,
+    env: &Env,
+) -> VmRun {
     // Host buffers outlive the context and the mapping that point into them.
     let mut bufs: Vec<AlignedMemory<{ ebpf::HOST_ALIGN }>> = regions
         .iter()
@@ -216,11 +459,13 @@ pub fn run(exe: &Exe, regions: &[RegionSpec], regs: &[u64; 11], cu: u64, mode: M
         .collect();
     let result;
     let return_data;
+    let return_program;
+    let logs;
     let remaining;
     let remaining_raw;
     let trace;
     {
-        with_context!(invoke_context, vec![]);
+        with_env!(invoke_context, log_collector, _cache, env, vec![]);
         let mut mrs = vec![exe.get_ro_region()];
         for (r, b) in regions.iter().zip(bufs.iter_mut()) {
             let s: &mut [u8] = b.as_slice_mut();
@@ -242,9 +487,21 @@ pub fn run(exe: &Exe, regions: &[RegionSpec], regs: &[u64; 11], cu: u64, mode: M
             )
         }
         .expect("memory mapping");
+        // As rt/vm.rs:174-180: the allocator manages `heap_size` bytes.
+        let heap_size = env.heap_size.unwrap_or_else(|| {
+            regions
+                .iter()
+                .find(|r| r.vaddr == ebpf::MM_HEAP_START)
+                .map_or(0, |r| r.len)
+        });
         invoke_context
             .memory_contexts
-            .mock_set_mapping_abi_v1(mapping);
+            .set_memory_context_abi_v1(MemoryContext::new(
+                BpfAllocator::new(heap_size),
+                vec![],
+                mapping,
+            ))
+            .expect("memory context");
         invoke_context.compute_meter.mock_set_remaining(cu);
         // As rt/vm.rs:191-199: the executable's context lifetime is erased.
         let exe: &Executable<InvokeContext<'_, '_>> = unsafe { std::mem::transmute(exe) };
@@ -278,14 +535,21 @@ pub fn run(exe: &Exe, regions: &[RegionSpec], regs: &[u64; 11], cu: u64, mode: M
             invoke_context.consume(left);
         }
         remaining = invoke_context.get_remaining();
-        return_data = invoke_context
-            .transaction_context
-            .get_return_data()
-            .1
-            .to_vec();
+        let (rp, rd) = invoke_context.transaction_context.get_return_data();
+        return_data = rd.to_vec();
+        return_program = rp.to_bytes();
+        drop(invoke_context);
+        logs = log_collector
+            .borrow()
+            .get_recorded_content()
+            .iter()
+            .map(|m| m.as_bytes().to_vec())
+            .collect();
     }
     VmRun {
         result,
+        logs,
+        return_program,
         remaining,
         remaining_raw,
         return_data,
