@@ -305,7 +305,10 @@ fn sweep_return_data(s: &mut SweepCtx, class: &str) -> Result<(), String> {
     let rd: u64 = match class {
         "no-data" => 0,
         "over-budget-copy" | "exact-budget" => 218 + s.rng.below(800),
-        _ => 1 + s.rng.below(60),
+        // more than the 4 bytes left before the heap's end, at most the
+        // 32 bytes of the read-only region
+        "dst-oob" | "dst-read-only" => 8 + s.rng.below(25),
+        _ => 2 + s.rng.below(59),
     };
     let src = BUF + 2048;
     let data = s.rng.bytes(rd as usize);
@@ -316,7 +319,7 @@ fn sweep_return_data(s: &mut SweepCtx, class: &str) -> Result<(), String> {
     s.spent += 100 + rd / 250;
     let len = match class {
         "len-0" => 0,
-        "partial" => s.rng.below(rd),
+        "partial" => 1 + s.rng.below(rd - 1),
         "full" | "exact-budget" | "over-budget-copy" => rd,
         "longer" => rd + 1 + s.rng.below(100),
         _ => rd,

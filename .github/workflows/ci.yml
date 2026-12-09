@@ -100,3 +100,5 @@ jobs:
           make difftest DIFFTEST_FLAGS=--require-jit
         env:
           DIFFTEST_CASES: 10000
+      - name: Directed cases under other seeds
+        run: make difftest-seeds
