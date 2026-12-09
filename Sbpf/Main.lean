@@ -47,7 +47,8 @@ hex), on a fault as `Sbpf.logAfterFault` leaves them. `regs`, `return_data`,
 `return_program` and `mem` are only printed on exit. `mem` covers the `check` ranges
 plus every range the run wrote (8 bytes at each store's address, and each syscall's
 `Syscall.writes`), clipped to the regions and merged. The groups' `output` functions
-(`Sbpf/Run/<Group>.lean`) may add fields.
+(`Sbpf/Run/<Group>.lean`) may add fields; `curve_misses` (`Sbpf/Run/Curve.lean`) is
+printed with every status.
 
 The trace mirrors the VM's `enable_register_tracing` (sbpf/interpreter.rs:197-199):
 one entry `[r0..r10, pc]` per step that got past the meter and fetch checks, i.e. per
@@ -166,6 +167,19 @@ def parseEnv (j : Json) : Except String Env := do
            hash := ← Hash.parseEnv (sub "hash"), curve := ← Curve.parseEnv (sub "curve"),
            cpi := ← Cpi.parseEnv (sub "cpi"), input := ← Input.parseEnv (sub "input") }
 
+/-- The state a fault left: for `SyscallError`, the syscall's state at the failure
+(as `logAfterFault`), else the state before the step. -/
+def faultState (p : Program) (s : State) (f : Fault) : State :=
+  match f with
+  | .syscall =>
+    match decode p.text s.pc with
+    | some (i, _) =>
+      match syscallOfHash i.imm.toUInt32 with
+      | some sc => (sc.failState { s with cu := s.cu - 1 }).getD s
+      | none => s
+    | none => s
+  | _ => s
+
 /-- The groups' extra outcome fields on exit. -/
 def groupOutput (s : State) : List (String × Lean.Json) :=
   Hash.output s ++ Curve.output s ++ Cpi.output s ++ Input.output s
@@ -217,11 +231,13 @@ def runCase (texts : Std.HashMap String ByteArray) (j : Json) :
         ("return_program", J (toHex s.sys.returnProgram)),
         ("mem", Json.arr (ranges.map fun (lo, hi) =>
           Json.arr #[J lo, J (toHex (readBytes s.mem (BitVec.ofNat 64 lo) (hi - lo)))])),
-        logJ s.log] ++ groupOutput s ++ common)
+        logJ s.log, Curve.misses s] ++ groupOutput s ++ common)
     | .fault f =>
       Json.mkObj ([("status", J "fault"), ("fault", J (faultName f)),
-        ("cu", J (cuAfterFault p res.pre f)), logJ (logAfterFault p res.pre f)] ++ common)
-    | .next s => Json.mkObj ([("status", J "fuel"), ("cu", J s.cu), logJ s.log] ++ common)
+        ("cu", J (cuAfterFault p res.pre f)), logJ (logAfterFault p res.pre f),
+        Curve.misses (faultState p res.pre f)] ++ common)
+    | .next s =>
+      Json.mkObj ([("status", J "fuel"), ("cu", J s.cu), logJ s.log, Curve.misses s] ++ common)
   return (texts, out)
 
 partial def main : IO UInt32 := do
