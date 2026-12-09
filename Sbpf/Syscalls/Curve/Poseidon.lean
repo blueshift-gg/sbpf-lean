@@ -135,7 +135,7 @@ def permute (state : Array Nat) : Array Nat :=
 
 /-- `hashv(Bn254X5, endianness, vals)` (`be`: big-endian); `none`: an error. -/
 def hashv (be : Bool) (vals : List Bytes) : Option Bytes := do
-  if vals.isEmpty || vals.length > 12 then none
+  if vals.isEmpty || vals.length > poseidonMaxInputs then none
   let xs ← vals.mapM fun v => do
     if v.length != 32 then none
     let x := if be then beNat v else leNat v

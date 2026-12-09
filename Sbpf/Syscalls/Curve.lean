@@ -35,43 +35,18 @@ open Crypto
 
 namespace Curve
 
-/-! ## Costs (rt/execution_budget.rs:207-262) -/
+/-! ## Costs
 
-def secp256k1RecoverCost : Nat := 25000
-def edwardsValidateCost : Nat := 159
-def edwardsAddCost : Nat := 473
-def edwardsSubCost : Nat := 475
-def edwardsMulCost : Nat := 2177
-def edwardsMsmBaseCost : Nat := 2273
-def edwardsMsmIncrementalCost : Nat := 758
-def ristrettoValidateCost : Nat := 169
-def ristrettoAddCost : Nat := 521
-def ristrettoSubCost : Nat := 519
-def ristrettoMulCost : Nat := 2208
-def ristrettoMsmBaseCost : Nat := 2303
-def ristrettoMsmIncrementalCost : Nat := 788
-def bn254G1AddCost : Nat := 334
-def bn254G2AddCost : Nat := 535
-def bn254G1MulCost : Nat := 3840
-def bn254G2MulCost : Nat := 15670
-def bn254PairingFirstCost : Nat := 36364
-def bn254PairingOtherCost : Nat := 12121
-def sha256BaseCost : Nat := 85
-def bn254G1CompressCost : Nat := 30
-def bn254G1DecompressCost : Nat := 398
-def bn254G2CompressCost : Nat := 86
-def bn254G2DecompressCost : Nat := 13610
-def poseidonCostA : Nat := 61
-def poseidonCostC : Nat := 542
+The costs (`secp256k1RecoverCost`, `edwardsAddCost`, …, `blsOnePairCost`) are in
+`Sbpf/Constants.lean`. -/
 
 /-- BLS12-381 costs by group (`false`: G1) and operation. -/
-def blsAddCost (g2 : Bool) : Nat := if g2 then 203 else 128
-def blsSubCost (g2 : Bool) : Nat := if g2 then 204 else 129
-def blsMulCost (g2 : Bool) : Nat := if g2 then 8255 else 4627
-def blsDecompressCost (g2 : Bool) : Nat := if g2 then 3050 else 2100
-def blsValidateCost (g2 : Bool) : Nat := if g2 then 1968 else 1565
-def blsOnePairCost : Nat := 25445
-def blsAdditionalPairCost : Nat := 13023
+def blsAddCost (g2 : Bool) : Nat := if g2 then blsG2AddCost else blsG1AddCost
+def blsSubCost (g2 : Bool) : Nat := if g2 then blsG2SubCost else blsG1SubCost
+def blsMulCost (g2 : Bool) : Nat := if g2 then blsG2MulCost else blsG1MulCost
+def blsDecompressCost (g2 : Bool) : Nat :=
+  if g2 then blsG2DecompressCost else blsG1DecompressCost
+def blsValidateCost (g2 : Bool) : Nat := if g2 then blsG2ValidateCost else blsG1ValidateCost
 
 /-- BLS12-381 sizes: an uncompressed point, a compressed one, a scalar, a Gt element. -/
 def blsPointSize (g2 : Bool) : Nat := if g2 then 192 else 96
@@ -377,7 +352,7 @@ def bigModExp : SyscallImpl where
   exec := do
     let pA ← arg 1
     let res ← arg 2
-    consume BigModExp.baseCost
+    consume bigModExpBaseCost
     let _ ← translateType false pA 48 8
     let f := fun (i : Nat) => do return (← readU64 (pA + BitVec.ofNat 64 (8 * i))).toNat
     let bA ← f 0
@@ -386,7 +361,7 @@ def bigModExp : SyscallImpl where
     let el ← f 3
     let mA ← f 4
     let ml ← f 5
-    if bl > BigModExp.maxBytes ∨ el > BigModExp.maxBytes ∨ ml > BigModExp.maxBytes then sysFail
+    if bl > bigModExpMaxBytes ∨ el > bigModExpMaxBytes ∨ ml > bigModExpMaxBytes then sysFail
     let exp ← loadSlice (BitVec.ofNat 64 eA) el
     let c ← match BigModExp.opCost bl ml exp with
       | none => do consume u64Max; sysFail
@@ -424,7 +399,7 @@ def poseidon : SyscallImpl where
     let res ← arg 5
     if params ≠ 0 then sysFail
     if endian > 1 then sysFail
-    if n > 12 then
+    if n > poseidonMaxInputs then
       logMsg (strBytes s!"Poseidon hashing {n} sequences is not supported")
       sysFail
     consume (poseidonCostA * (n * n) + poseidonCostC)

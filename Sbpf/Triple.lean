@@ -283,7 +283,7 @@ solana-compiler-builtins' `xtask/src/difftest.rs`): stack (64 frames), heap (32 
 `Program` carries none. -/
 def v3Regions (inputLen : Nat) : List Region :=
   [{ start := mmStackStart, len := maxCallDepth * stackFrameSize, writable := true },
-   { start := mmHeapStart, len := 32 * 1024, writable := true },
+   { start := mmHeapStart, len := defaultHeapSize, writable := true },
    { start := mmInputStart, len := inputLen, writable := true }]
 
 /-- A valid input region length for a 0-account instruction (note §4.4):

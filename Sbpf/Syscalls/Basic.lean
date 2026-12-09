@@ -216,16 +216,10 @@ def syscallOfHash (h : UInt32) : Option Syscall :=
   else if h = 0xa226d3eb then some .setReturnData
   else syscallOfHashOther h
 
-/-! ## Cost constants (rt/execution_budget.rs:205-262) -/
+/-! ## Numeric helpers
 
-def syscallBaseCost : Nat := 100
-def memOpBaseCost : Nat := 10
-def cpiBytesPerUnit : Nat := 250
-def sysvarBaseCost : Nat := 100
-def log64Units : Nat := 100
-def logPubkeyUnits : Nat := 100
-/-- `MAX_RETURN_DATA` (cpi/lib.rs:330). -/
-def maxReturnData : Nat := 1024
+The cost constants (`syscallBaseCost`, `memOpBaseCost`, `cpiBytesPerUnit`, …) and the
+limits (`maxReturnData`, …) are in `Sbpf/Constants.lean`. -/
 
 /-- `u64::MAX`. -/
 def u64Max : Nat := 2 ^ 64 - 1

@@ -65,9 +65,10 @@ structure Target where
   bound : String → Option (State → Nat) := fun _ => none
 
 /-- Stack size of the run (`program-test`'s Mollusk stack: 64 frames of 4096 bytes). -/
-def stackLen : Nat := 64 * stackFrameSize
+def stackLen : Nat := stackSize
 
-def defaultCu : Nat := 1400000
+/-- The compute units of a case without `cu` (`maxComputeUnitLimit`, Mollusk's). -/
+def defaultCu : Nat := maxComputeUnitLimit
 
 /-- The `sbpf-run` case of `scenario` for the builtin at `entry`. -/
 def toCase (t : Target) (entry : Nat) (sc : Json) : Except String Json := do

@@ -224,9 +224,9 @@ def pairingValue (pairs : List (Pt Nat × Pt Fp2)) : Fp12 :=
     | _ => acc) Tower.one
   tower.conj (tower.finalExp R 3 f)
 
-/-- `bls12_381_pairing_map(g1s, g2s)`: `n ≤ 8`; no pairs: the identity. -/
+/-- `bls12_381_pairing_map(g1s, g2s)`: `n ≤ blsMaxPairs` (8); no pairs: the identity. -/
 def pairingMap (be : Bool) (g1s g2s : List Bytes) : Option Bytes := do
-  if g1s.length != g2s.length || g1s.length > 8 then none
+  if g1s.length != g2s.length || g1s.length > blsMaxPairs then none
   if g1s.isEmpty then return gtBytes be Tower.one
   let pairs ← (g1s.zip g2s).mapM fun (a, b) => do
     let p ← g1Full (conv false be a)

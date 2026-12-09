@@ -17,6 +17,7 @@ Lean core and Std only (no Mathlib); the toolchain is pinned in `lean-toolchain`
 | Path | |
 |---|---|
 | `Sbpf/Isa.lean`, `Decode.lean`, `Chunks.lean` | instruction set, decoder, the v3 `RequisiteVerifier`, an assembler |
+| `Sbpf/Constants.lean` | every VM and runtime constant (memory map, stack, heap, CU limits, account and resize limits, CPI depth and sizes, syscall costs), each with its source |
 | `Sbpf/State.lean`, `Env.lean`, `Env/`, `Memory.lean`, `Semantics.lean` | machine state (with the runtime environment, the log and the syscalls' state), memory regions and address translation, `step` / `run` |
 | `Sbpf/Syscalls.lean`, `Syscalls/` | the 42 registered syscalls: registry, syscall monad and translation helpers (`Basic.lean`), one file per group (`Mem`, `Log`, `Runtime`, `Sysvar` modelled; `Hash`, `Pda`, `Curve`, `Cpi` not yet: they fault `unmodelled`), and the dispatch |
 | `Sbpf/Abi.lean`, `Triple.lean` | the calling convention, specs (`Spec`: `pre`, `post`, `writes`, `cuBound`) and the triple `Satisfies p entry spec`; `Verified` adds the non-vacuity side conditions |
@@ -38,7 +39,7 @@ checks this for every declaration of the `Sbpf` library (`scripts/lean-check.sh`
 ```sh
 make lean       # lake build (Sbpf, Sbpf.Test.*, sbpf-run) + sorry/axiom check
 make difftest   # model vs solana-sbpf: regressions, coverage sweep, 10000 generated cases
-make test       # the conformance crate's unit tests
+make test       # the conformance crate's unit tests (and the constants check)
 ```
 
 `make difftest` takes `DIFFTEST_CASES`, `DIFFTEST_SEED` and `DIFFTEST_FLAGS`
@@ -55,8 +56,12 @@ runtime environment (`conformance/src/env.rs`: sysvars, epoch stakes, log limit,
 instruction trace) that configures the real `InvokeContext`. See the module doc
 of `conformance/src/difftest.rs`.
 
-A run has three parts:
+A run has four parts:
 
+- the constants check: every constant of `Sbpf/Constants.lean` against the value
+  the real crates give (`conformance/src/constants.rs`; note §1.4). When the VM
+  changes, bump the crate versions and `make difftest` lists every constant that
+  moved;
 - the opcode-set check: the coverage target's opcode list, the model's
   `mnemonic` table (`Sbpf/Isa.lean`) and the opcodes the v3 verifier accepts
   must be the same 113 opcodes; and the syscall registry check against the

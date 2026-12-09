@@ -110,11 +110,8 @@ After step 3 the region's host buffer is the account's `Vec` after `resize` (or 
 and glibc align to 16, or the unmoved buffer, whose offset was already 0 for non-empty
 data. So the grown region's `hostOff` is 0 (note §4.5.3). -/
 
-/-- `MAX_ACCOUNT_DATA_LEN` (txc/lib.rs:19): 10 MiB. -/
-def maxAccountDataLen : Nat := 10 * 1024 * 1024
-
-/-- `MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION` (txc/lib.rs:23): 20 MiB. -/
-def maxAccountDataGrowth : Int := 2 * maxAccountDataLen
+/-! The limits (`maxAccountDataLen`, `maxAccountDataGrowth`) are in
+`Sbpf/Constants.lean`. -/
 
 /-- `max_len` of the handler: the start of the region after `r` (by start address)
 minus `r`'s start, or `u64::MAX` minus it for the last region. -/

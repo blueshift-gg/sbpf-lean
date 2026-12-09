@@ -316,13 +316,6 @@ end Crypto
 
 /-! ## The syscall (sys/lib.rs:2717-2788) -/
 
-/-- `sha256_base_cost` (rt/execution_budget.rs:213), charged by all four hashes. -/
-def sha256BaseCost : Nat := 85
-/-- `sha256_byte_cost` (rt/execution_budget.rs:214). -/
-def sha256ByteCost : Nat := 1
-/-- `sha256_max_slices` (rt/execution_budget.rs:79). -/
-def sha256MaxSlices : Nat := 20000
-
 /-- The bytes of the `VmSlice<u8>`s `fields`, charging each as the hash syscall does:
 translate the slice (a load, never translated when empty), charge
 `max(mem_op_base_cost, sha256_byte_cost * (len / 2))` (saturating), then absorb it. -/

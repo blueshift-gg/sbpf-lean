@@ -1,3 +1,4 @@
+import Sbpf.Constants
 import Sbpf.Env.Runtime
 import Sbpf.Env.Hash
 import Sbpf.Env.Curve
@@ -23,11 +24,11 @@ structure Env where
   /-- `get_stack_height()`: 1 for a top-level instruction. -/
   stackHeight : Nat := 1
   /-- The log collector's byte limit (`LogCollector::bytes_limit`, `None`: unlimited);
-  the runtime's default is 10 000 (svm-log-collector/src/lib.rs:5). -/
-  logLimit : Option Nat := some 10000
+  the runtime's default is `logMessagesBytesLimit`. -/
+  logLimit : Option Nat := some logMessagesBytesLimit
   /-- The heap size the allocator of `sol_alloc_free_` manages (`BpfAllocator::new(heap_size)`,
   rt/vm.rs:152, 176-180). -/
-  heapSize : Nat := 32 * 1024
+  heapSize : Nat := defaultHeapSize
   runtime : RuntimeEnv := {}
   hash : HashEnv := {}
   curve : CurveEnv := {}

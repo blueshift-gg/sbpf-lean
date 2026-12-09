@@ -48,30 +48,13 @@ empty buffer is never translated). The bytes the region later exposes by growth 
 
 namespace Sbpf.Cpi
 
-/-! ## Constants -/
+/-! ## Constants
 
-/-- `invoke_units` (`DEFAULT_INVOCATION_COST`, rt/execution_budget.rs:21). -/
-def invokeUnits : Nat := 946
-/-- `MAX_SIGNERS` (rt/cpi.rs:62). -/
-def maxSigners : Nat := 16
-/-- `MAX_SEEDS` (solana-address). -/
-def maxSeeds : Nat := 16
-/-- `MAX_CPI_ACCOUNT_INFOS` (rt/cpi.rs:106). -/
-def maxAccountInfos : Nat := 255
-/-- `MAX_ACCOUNTS_PER_INSTRUCTION` (txc/lib.rs:17). -/
-def maxIxAccounts : Nat := 255
-/-- `MAX_INSTRUCTION_DATA_LEN` (txc/lib.rs:18). -/
-def maxIxData : Nat := 10 * 1024
-/-- `ACCOUNT_INFO_BYTE_SIZE` (rt/cpi.rs:63-68). -/
-def accountInfoByteSize : Nat := 80
-/-- `MAX_PERMITTED_DATA_INCREASE`. -/
-def maxPermittedDataIncrease : Nat := 10 * 1024
-/-- `MAX_ACCOUNT_DATA_LEN` (txc/lib.rs:19). -/
-def maxAccountDataLen : Nat := 10 * 1024 * 1024
-/-- `MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION` (txc/lib.rs:23). -/
-def maxGrowthPerTx : Int := 2 * 10 * 1024 * 1024
-/-- `size_of::<AccountMeta>()`: pubkey, is_signer, is_writable (repr(C)). -/
-def accountMetaSize : Nat := 34
+The limits and costs (`invokeUnits`, `maxSigners`, `maxSeeds`, `maxCpiAccountInfos`,
+`maxAccountsPerInstruction`, `maxInstructionDataLen`, `accountInfoByteSize`,
+`maxPermittedDataIncrease`, `maxAccountDataLen`, `maxAccountDataGrowth`,
+`accountMetaSize`) are in `Sbpf/Constants.lean`. -/
+
 /-- Offset of the value in an `Rc<RefCell<T>>`'s allocation (`RcBox`: strong, weak; then
 `RefCell`: borrow flag, value). Checked against the host by the differential test. -/
 def rcValueOff : BitVec 64 := 24
@@ -122,7 +105,7 @@ structure Ix where
 
 /-- `check_instruction_size` (rt/cpi.rs:129-144). -/
 def checkInstructionSize (accounts dataLen : Nat) : SysM Unit :=
-  ensure (accounts ≤ maxIxAccounts && dataLen ≤ maxIxData)
+  ensure (accounts ≤ maxAccountsPerInstruction && dataLen ≤ maxInstructionDataLen)
 
 /-- The translation charge of an instruction: `data_len / 250 + (accounts × 34) / 250`
 (rt/cpi.rs:560-574, 695-709). -/
@@ -436,7 +419,7 @@ def translateAccounts (abi : Abi) (addr : BitVec 64) (len : Nat) (callee : List 
   let size := abi.infoSize
   ensure (satAdd addr.toNat (satMul len size) < mmInputStart.toNat)
   let _ ← translateSlice false addr len size 8
-  ensure (len ≤ maxAccountInfos)
+  ensure (len ≤ maxCpiAccountInfos)
   consume (satMul len accountInfoByteSize / cpiBytesPerUnit)
   let keys ← (List.range len).mapM fun k => do
     let kp ← readU64 (addr + BitVec.ofNat 64 (size * k))
@@ -485,7 +468,7 @@ def setLamports (ci t v : Nat) : SysM Unit := do
 def setDataLength (ci t n : Nat) : SysM Unit := do
   let a ← account t
   ensure (n ≤ maxAccountDataLen)
-  ensure ((← resizeDelta) + ((n : Int) - a.data.length) ≤ maxGrowthPerTx)
+  ensure ((← resizeDelta) + ((n : Int) - a.data.length) ≤ maxAccountDataGrowth)
   ensure (← canChange ci a)
   if a.data.length ≠ n then
     addResizeDelta ((n : Int) - a.data.length)

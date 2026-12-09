@@ -4,6 +4,8 @@
 //! configure them (docs/sbpf-v3-semantics.md).
 //!
 //! - `vm`: the reference VM and runtime;
+//! - `constants`: the model's VM and runtime constants (`Sbpf/Constants.lean`)
+//!   against the crates';
 //! - `elf`: a minimal v3 ELF writer and reader;
 //! - `elf_load`: the ELF loader and verifier (`Sbpf.loadElf`) against
 //!   `Executable::load` + `RequisiteVerifier`;
@@ -17,6 +19,7 @@
 //! - `run`: the generic driver the `sbpf-difftest` binary (and dependants
 //!   such as solana-compiler-builtins' `xtask difftest`) call.
 
+pub mod constants;
 pub mod coverage;
 pub mod difftest;
 pub mod elf;
