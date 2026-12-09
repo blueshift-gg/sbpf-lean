@@ -59,6 +59,9 @@ pub fn build(text: &[u8], rodata: &[u8], entry: u64) -> Vec<u8> {
 pub struct Parsed {
     pub text: Vec<u8>,
     pub rodata: Vec<u8>,
+    /// The rodata's offset in the file (the VM borrows rodata from the ELF
+    /// bytes, an `AlignedMemory<16>`, so this fixes its host alignment).
+    pub rodata_offset: usize,
     pub vaddr: u64,
     pub entry: u64,
 }
@@ -95,11 +98,11 @@ pub fn parse(elf: &[u8]) -> Result<Parsed, String> {
     if phnum == 0 {
         return Err("no program headers".into());
     }
-    let (rodata, text_ph) = if ph(0).0 == PF_R {
+    let (rodata, rodata_offset, text_ph) = if ph(0).0 == PF_R {
         let (_, off, _, size) = ph(0);
-        (elf[off..off + size].to_vec(), 1)
+        (elf[off..off + size].to_vec(), off, 1)
     } else {
-        (Vec::new(), 0)
+        (Vec::new(), 0, 0)
     };
     let (flags, off, vaddr, size) = ph(text_ph);
     if flags != PF_X {
@@ -108,6 +111,7 @@ pub fn parse(elf: &[u8]) -> Result<Parsed, String> {
     Ok(Parsed {
         text: elf[off..off + size].to_vec(),
         rodata,
+        rodata_offset,
         vaddr,
         entry: (entry_addr - vaddr) / 8,
     })

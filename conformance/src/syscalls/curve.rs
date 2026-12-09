@@ -10,7 +10,7 @@ use super::{Call, Group, RunState, SweepCtx};
 pub const GROUP: Group = Group {
     syscalls: &[],
     classes: |_| Vec::new(),
-    charges: |_: &Call| None,
+    charges: |_: &Call, _: &RunState| None,
     classify: |_: &Call, _: &mut RunState| Vec::new(),
     sweep: |_: &mut SweepCtx, h, c| {
         Err(format!(

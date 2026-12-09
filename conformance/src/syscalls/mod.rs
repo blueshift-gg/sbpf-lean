@@ -23,7 +23,6 @@ use solana_sbpf::error::EbpfError;
 use solana_syscalls::SyscallError;
 
 use crate::{
-    difftest::{Case, Prog},
     env::Env,
     generate::{Asm, Layout, Rng},
     vm::{Loaders, RegionSpec},
@@ -171,9 +170,10 @@ pub struct Group {
     /// The coverage classes of a syscall, budget classes included.
     pub classes: fn(u32) -> Vec<&'static str>,
     /// The charges a call makes, in order, each with the class it fails as
-    /// when the meter is short; `None` when they depend on memory the case
-    /// changed before the call (`Call::mem`).
-    pub charges: fn(&Call) -> Option<Charges>,
+    /// when the meter is short; `None` when they depend on something unknown
+    /// (memory the case changed before the call, `Call::mem`, or an unknown
+    /// `RunState`). Called before `classify` updates the `RunState`.
+    pub charges: fn(&Call, &RunState) -> Option<Charges>,
     /// The classes a call exercised besides the budget ones.
     pub classify: fn(&Call, &mut RunState) -> Vec<&'static str>,
     /// Build the sweep case for `(syscall, class)`.
@@ -259,10 +259,12 @@ pub struct Call<'a> {
     /// The initial memory, if nothing was written before this call.
     pub mem: Option<Mem<'a>>,
     pub env: &'a Env,
-    pub prog: &'a Prog,
-    pub case: &'a Case,
+    /// The program text.
+    pub text: &'a [u8],
     /// The register trace from the call on (`[0]` is the call's own entry).
     pub trace: &'a [[u64; 12]],
+    /// The VM's final memory, if nothing was written after this call.
+    pub after: Option<Mem<'a>>,
 }
 
 impl Call<'_> {
@@ -325,6 +327,40 @@ impl RunState {
 impl Default for RunState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Replay the log collector (`Sbpf.Log.push`) for a call that logged a
+/// message of `len` bytes (`None`: unknown, which ends the replay): the
+/// message was `accepted` (`below-limit`: with the bytes counted reaching
+/// exactly limit - 1), `truncates` (the first dropped one, which logs "Log
+/// truncated"; `at-limit`: exactly at the limit) or `dropped`; `unlimited`
+/// without a limit.
+pub fn log_replay(st: &mut RunState, env: &Env, len: Option<u64>) -> Option<&'static str> {
+    let Some(limit) = env.log_limit else {
+        return Some("unlimited");
+    };
+    let (Some((bytes, trunc)), Some(len)) = (st.log, len) else {
+        st.log = None;
+        return None;
+    };
+    let b = bytes.saturating_add(len);
+    if b >= limit {
+        st.log = Some((bytes, true));
+        Some(if trunc {
+            "dropped"
+        } else if b == limit {
+            "at-limit"
+        } else {
+            "truncates"
+        })
+    } else {
+        st.log = Some((b, trunc));
+        Some(if b + 1 == limit {
+            "below-limit"
+        } else {
+            "accepted"
+        })
     }
 }
 
@@ -426,6 +462,9 @@ pub struct SweepCtx<'a> {
     pub env: Env,
     /// The budget; `None` is plenty.
     pub cu: Option<u64>,
+    /// CUs charged by syscalls emitted before the measured call (for the
+    /// budget classes).
+    pub spent: u64,
     pub loaders: &'a Loaders,
 }
 
@@ -447,6 +486,34 @@ impl SweepCtx<'_> {
             r.data.resize(o + bytes.len(), 0);
         }
         r.data[o..o + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// Store `v` at `addr` with `lddw r0, v; stxdw [r9], r0` (`r9 = addr`)
+    /// before the call (memory the call reads that the case cannot preset).
+    pub fn store64(&mut self, addr: u64, v: u64) {
+        self.asm.lddw(9, addr);
+        self.asm.lddw(0, v);
+        self.asm.i(crate::generate::ins(0x7b, 9, 0, 0, 0));
+    }
+
+    /// The charges of a call of `h` with `args` on the initial memory so far.
+    pub fn charges(&self, h: u32, args: [u64; 5]) -> Option<Charges> {
+        let spans: Vec<(u64, u64, bool)> = std::iter::once((0, self.rodata.len() as u64, false))
+            .chain(self.regions.iter().map(|r| (r.vaddr, r.len, r.writable)))
+            .collect();
+        let call = Call {
+            h,
+            args,
+            spans: &spans,
+            cu: None,
+            outcome: Outcome::Ok(None),
+            mem: Some(self.mem()),
+            env: &self.env,
+            text: &[],
+            trace: &[],
+            after: None,
+        };
+        (group(h)?.charges)(&call, &RunState::new())
     }
 
     /// The initial memory so far.
@@ -496,18 +563,24 @@ impl SweepCtx<'_> {
                     return Err(format!("sweep: charge {c} is 0"));
                 }
                 // the meter after the call's own CU is total + a - 1
-                self.cu = Some(before + total + a);
+                self.cu = Some(before + self.spent + total + a);
                 return Ok(());
             }
             total += a;
         }
         if class == "exact-budget" {
-            self.cu = Some(before + 1 + total);
+            self.cu = Some(before + self.spent + 1 + total);
             return Ok(());
         }
         Err(format!("sweep: no charge {class}"))
     }
 }
+
+/// The input region's address and length in the sweep's layout
+/// (`coverage::sweep_layout`): rodata 16 bytes at 0, an 8 KiB stack, a
+/// 64-byte heap, a 64-byte writable input region and a 32-byte read-only
+/// region right after it.
+pub use crate::coverage::{HEAP_END, HEAP_LEN, INPUT_LEN, RO_START};
 
 /// A random 32-byte key.
 pub fn key(rng: &mut Rng) -> [u8; 32] {

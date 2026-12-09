@@ -224,36 +224,63 @@ fn run_cpi(ic: &mut Ctx2, ix: &Ix) -> Result<(), String> {
 
 type Ctx2<'a, 'b> = InvokeContext<'a, 'b>;
 
+/// Configure top-level instruction `i` (`configure_instruction_at_index`,
+/// with the deduplication map `configure_top_level_instruction_for_tests`
+/// builds).
+fn configure_top(ic: &mut Ctx2, i: usize, ix: &Ix) -> Result<(), String> {
+    let n = ic.transaction_context.get_number_of_accounts() as usize;
+    let mut dedup = vec![u16::MAX; n];
+    for (k, (a, _, _)) in ix.accounts.iter().enumerate() {
+        if dedup[*a as usize] == u16::MAX {
+            dedup[*a as usize] = k as u16;
+        }
+    }
+    ic.transaction_context
+        .configure_instruction_at_index(
+            i,
+            ix.program,
+            instruction_accounts(ix),
+            dedup,
+            std::borrow::Cow::Owned(ix.data.clone()),
+            None,
+        )
+        .map_err(|e| format!("configure {i}: {e:?}"))
+}
+
 /// Build the instruction trace of `tx` and push the current instruction.
+/// As the transaction processor does, every top-level instruction is
+/// configured first (solana-svm-4.3.0/src/transaction_processor.rs:1596-1607
+/// mirrors it), then they run in order; CPIs are configured as they happen.
 fn setup_tx(ic: &mut Ctx2, tx: &Tx) -> Result<(), String> {
-    let top = |ic: &mut Ctx2, ix: &Ix| -> Result<(), String> {
-        ic.transaction_context
-            .configure_top_level_instruction_for_tests(
-                ix.program,
-                instruction_accounts(ix),
-                ix.data.clone(),
-            )
-            .map_err(|e| format!("configure: {e:?}"))?;
-        ic.push().map_err(|e| format!("push: {e:?}"))
+    let current = Ix {
+        program: 1,
+        ..tx.current.clone()
     };
+    let mut tops: Vec<&Ix> = tx.before.iter().collect();
+    tops.push(tx.stack.first().map_or(&current, |l| &l.ix));
+    let later = Ix {
+        program: 0,
+        ..Ix::default()
+    };
+    for _ in 0..tx.after {
+        tops.push(&later);
+    }
+    for (i, ix) in tops.iter().enumerate() {
+        configure_top(ic, i, ix)?;
+    }
     for ix in &tx.before {
-        top(ic, ix)?;
+        ic.push().map_err(|e| format!("push: {e:?}"))?;
         for c in &ix.cpis {
             run_cpi(ic, c)?;
         }
         ic.pop().map_err(|e| format!("pop: {e:?}"))?;
     }
-    let current = Ix {
-        program: 1,
-        ..tx.current.clone()
-    };
+    ic.push().map_err(|e| format!("push: {e:?}"))?;
     if tx.stack.is_empty() {
-        return top(ic, &current);
+        return Ok(());
     }
     for (k, level) in tx.stack.iter().enumerate() {
-        if k == 0 {
-            top(ic, &level.ix)?;
-        } else {
+        if k > 0 {
             ic.transaction_context
                 .configure_next_cpi_for_tests(
                     level.ix.program,

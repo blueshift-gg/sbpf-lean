@@ -608,6 +608,30 @@ pub fn classify(prog: &Prog, case: &Case, r: &Reference) -> BTreeSet<Pair> {
         rodata: &prog.rodata,
         regions: &case.regions,
     };
+    let final_regions: Vec<RegionSpec> = case
+        .regions
+        .iter()
+        .zip(&r.run.mem)
+        .map(|(g, m)| RegionSpec {
+            data: m.clone(),
+            ..g.clone()
+        })
+        .collect();
+    let final_mem = Mem {
+        rodata: &prog.rodata,
+        regions: &final_regions,
+    };
+    // The last step that may write memory (a store or a writing syscall).
+    let last_writer = trace.iter().rposition(|e| {
+        text.get(8 * e[11] as usize..8 * e[11] as usize + 8)
+            .is_some_and(|b| {
+                matches!(b[0] & 7, 2 | 3)
+                    || (b[0] == 0x85
+                        && b[1] >> 4 == 0
+                        && !syscalls::NON_WRITING
+                            .contains(&u32::from_le_bytes(b[4..8].try_into().unwrap())))
+            })
+    });
     for (k, e) in trace.iter().enumerate() {
         let pc = e[11];
         let Some(b) = text.get(8 * pc as usize..8 * pc as usize + 8) else {
@@ -730,11 +754,11 @@ pub fn classify(prog: &Prog, case: &Case, r: &Reference) -> BTreeSet<Pair> {
                                 outcome,
                                 mem: (!dirty).then_some(mem),
                                 env: &case.env,
-                                prog,
-                                case,
+                                text: &prog.text,
                                 trace: &trace[k..],
+                                after: (last_writer.is_none_or(|w| w <= k)).then_some(final_mem),
                             };
-                            let charges = (g.charges)(&call);
+                            let charges = (g.charges)(&call, &st);
                             if done || faulted {
                                 if let Some(ch) = &charges {
                                     add(Row::Sys(h), &syscalls::budget_classes(&call, ch));
@@ -940,9 +964,9 @@ pub fn check_opcode_set(isa_path: &Path, loaders: &Loaders) -> Result<usize, Str
 /* The sweep: one directed case per target pair.                            */
 /* ------------------------------------------------------------------------ */
 
-pub(crate) const INPUT_LEN: u64 = 64;
+pub const INPUT_LEN: u64 = 64;
 const RO_LEN: u64 = 32;
-pub(crate) const HEAP_LEN: u64 = 64;
+pub const HEAP_LEN: u64 = 64;
 const STACK_LEN: u64 = 8192;
 const RODATA_LEN: usize = 16;
 
@@ -979,8 +1003,8 @@ fn sweep_layout(rng: &mut Rng) -> (Vec<u8>, Vec<RegionSpec>) {
     (rodata, regions)
 }
 
-pub(crate) const RO_START: u64 = MM_INPUT_START + INPUT_LEN;
-pub(crate) const HEAP_END: u64 = MM_HEAP_START + HEAP_LEN;
+pub const RO_START: u64 = MM_INPUT_START + INPUT_LEN;
+pub const HEAP_END: u64 = MM_HEAP_START + HEAP_LEN;
 
 /// A sweep case under construction.
 struct Sweep {
@@ -1322,6 +1346,7 @@ pub fn sweep(seed: u64, k: u64, loaders: &Loaders) -> Result<Case, String> {
             regions,
             env: Env::default(),
             cu: None,
+            spent: 0,
             loaders,
         };
         (g.sweep)(&mut ctx, h, class)?;

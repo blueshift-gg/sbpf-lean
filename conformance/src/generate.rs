@@ -14,11 +14,15 @@
 //!   start) of rodata, stack, heap and input regions, an input region with an
 //!   adjacent read-only region, gaps between regions, the unmapped code
 //!   segment, address wrap-around, and stores to read-only regions.
-//! - `syscall`: the six modelled syscalls with edge arguments: lengths around
+//! - `syscall`: the modelled syscalls (`crate::syscalls`, each group's
+//!   `random`) with edge arguments: for the memory syscalls lengths around
 //!   multiples of 250 and huge ones (cost exhausting the meter), ranges
 //!   straddling region ends, overlapping `sol_memcpy_`, misaligned and
 //!   read-only `sol_memcmp_` result pointers, return data of 0, 1024 and 1025
-//!   bytes, and `sol_remaining_compute_units` pairs (self-inclusion).
+//!   bytes, and `sol_remaining_compute_units` pairs (self-inclusion); for the
+//!   runtime syscalls strings, slices, keys and headers stored on the stack
+//!   first, misaligned and out-of-bounds pointers. Half of the `syscall` and
+//!   `random` cases run in a random environment (`crate::env::random`).
 //! - `call`: internal calls and `callx` to valid, misaligned, out-of-range and
 //!   `lddw`-second-slot targets, `call` with `src` outside {0, 1}, unknown
 //!   syscall hashes, and recursion through the 64-frame limit.

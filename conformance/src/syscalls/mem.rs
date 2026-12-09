@@ -75,12 +75,12 @@ fn cost(h: u32, args: &[u64; 5]) -> u64 {
     }
 }
 
-fn charges(c: &Call) -> Option<Charges> {
+fn charges(c: &Call, _: &RunState) -> Option<Charges> {
     Some(vec![("over-budget", cost(c.h, &c.args))])
 }
 
 fn classify(c: &Call, st: &mut RunState) -> Vec<&'static str> {
-    let mut out = budget_classes(c, &charges(c).unwrap());
+    let mut out = budget_classes(c, &charges(c, st).unwrap());
     if c.h == SYS_RETURN_DATA && c.ok() {
         st.return_len = Some(c.args[1]);
     }
@@ -128,7 +128,7 @@ fn classify(c: &Call, st: &mut RunState) -> Vec<&'static str> {
         SYS_MEMCMP => {
             let n = r3;
             // `ldxw r0, [r4]` right after: the result.
-            let text = &c.prog.text;
+            let text = c.text;
             let pc = c.trace[0][11] as usize;
             let next = text.get(8 * (pc + 1)..8 * (pc + 1) + 8);
             let cmp = (next.is_some_and(|i| i[0] == 0x61 && i[1] == 0x40 && i[2..4] == [0, 0]))

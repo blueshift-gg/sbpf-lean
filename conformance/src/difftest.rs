@@ -111,6 +111,8 @@ pub struct Prog {
     pub text_id: String,
     pub text: Vec<u8>,
     pub rodata: Vec<u8>,
+    /// The rodata's host address modulo 16 (`Region.hostOff`).
+    pub rodata_host_off: u64,
     pub vaddr: u64,
     pub exact: Exe,
     pub traced: Exe,
@@ -123,6 +125,7 @@ impl Prog {
             text_id,
             text: p.text,
             rodata: p.rodata,
+            rodata_host_off: (p.rodata_offset % 16) as u64,
             vaddr: p.vaddr,
             exact: vm::load(bytes, &loaders.exact, true)?,
             traced: vm::load(bytes, &loaders.traced, false)?,
@@ -246,6 +249,20 @@ pub fn reference(prog: &Prog, case: &Case) -> Reference {
     }
 }
 
+/// The `env` of `sbpf-run`'s input for `case` (`vm::model_env`, with the
+/// allocator's heap size, which defaults to the heap region's length).
+pub fn model_env(case: &Case) -> Value {
+    let mut e = vm::model_env(&case.env);
+    let heap = case.env.heap_size.unwrap_or_else(|| {
+        case.regions
+            .iter()
+            .find(|r| r.vaddr == solana_sbpf::ebpf::MM_HEAP_START)
+            .map_or(0, |r| r.len)
+    });
+    e["heap_size"] = json!(heap);
+    e
+}
+
 /// A running `sbpf-run`.
 pub struct Model {
     child: Child,
@@ -278,7 +295,7 @@ impl Model {
     ) -> Result<Value, String> {
         let mut regions = vec![json!({
             "vaddr": 0, "len": prog.rodata.len(), "writable": false,
-            "data": hexser::encode(&prog.rodata),
+            "data": hexser::encode(&prog.rodata), "host_off": prog.rodata_host_off,
         })];
         regions.extend(case.regions.iter().map(|r| {
             json!({"vaddr": r.vaddr, "len": r.len, "writable": r.writable,
@@ -293,7 +310,7 @@ impl Model {
             "regions": regions,
             "check": check.iter().map(|(a, n)| json!([a, n])).collect::<Vec<_>>(),
             "trace": trace,
-            "env": vm::model_env(&case.env),
+            "env": model_env(case),
         });
         if self.sent.insert(prog.text_id.clone()) {
             msg["text"] = json!(hexser::encode(&prog.text));
