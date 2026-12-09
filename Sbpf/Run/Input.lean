@@ -1,5 +1,6 @@
 import Sbpf.Run.Json
 import Sbpf.Input
+import Sbpf.Syscalls
 
 /-!
 # `sbpf-run`: the program input (group E)
@@ -19,9 +20,9 @@ and a region may carry `"account": n` (`Region.account`, the handler payload).
 
 A line with an `input` object is an input case (`runInput`): the model serializes the
 instruction (`Sbpf.Input.serialize`), builds the entry state (`Sbpf.Input.initState`, heap
-size 0), applies the
-stores `edits` in order as `st`/`stx` would (`Sbpf.storeH`, access-violation handler
-included) until one faults, and if none did, deserializes and checks the balance
+size 0), applies `edits` in order until one faults (a store as `st`/`stx` run it,
+`Sbpf.storeH`, access-violation handler included; or a syscall with `r1..r4`,
+`Syscall.run`), and if none did, deserializes and checks the balance
 (`Sbpf.Input.finish`).
 
 ```
@@ -31,7 +32,8 @@ included) until one faults, and if none did, deserializes and checks the balance
     "program": n,                                 -- the program account's index
     "ix": [[index, signer, writable], ...],       -- instruction accounts
     "data": hex,                                  -- instruction data
-    "edits": [[addr, width, value], ...]? } }     -- width 1, 2, 4 or 8
+    "edits": [[addr, width, value]                -- a store, width 1, 2, 4 or 8
+              | {"sys": name, "args": [r1, r2, r3, r4]}, ...]? } }  -- a syscall
 ```
 
 `data_len` pads `data` with zeros to that length. Output:
@@ -103,12 +105,26 @@ def parseAccount (a : Json) : Except String (Account × Placement) := do
             executable := flag "executable" },
           { shared := flag "shared", hostOff := ← natD a "host_off" 0 })
 
-/-- Apply the stores in order; the state and the number that succeeded, and whether
+/-- One step after serialization: a store (`st`/`stx`) or a syscall with `r1..r4`. -/
+inductive Edit
+  | store (addr w v : Nat)
+  | sys (sc : Syscall) (args : List Nat)
+
+/-- Run one step: a store through `storeH`, a syscall through `Syscall.run` (with a
+meter that cannot run out). -/
+def Edit.run (s : State) : Edit → Except Fault State
+  | .store addr w v => storeH s (BitVec.ofNat 64 addr) w (BitVec.ofNat 64 v)
+  | .sys sc args =>
+    let s := (List.range 4).foldl (fun s k => s.setReg (k + 1) (BitVec.ofNat 64 (args.getD k 0)))
+      { s with cu := 1000000 }
+    sc.run s
+
+/-- Apply the steps in order; the state and the number that succeeded, and whether
 one faulted. -/
-def applyEdits (s : State) : List (Nat × Nat × Nat) → State × Nat × Bool
+def applyEdits (s : State) : List Edit → State × Nat × Bool
   | [] => (s, 0, false)
-  | (addr, w, v) :: rest =>
-    match storeH s (BitVec.ofNat 64 addr) w (BitVec.ofNat 64 v) with
+  | e :: rest =>
+    match e.run s with
     | .error _ => (s, 0, true)
     | .ok s' => let (t, k, f) := applyEdits s' rest; (t, k + 1, f)
 
@@ -121,8 +137,12 @@ def runInput (j : Json) : Except String Json := do
     return ({ index := ← e[0]!.getNat?, signer := ← e[1]!.getBool?,
               writable := ← e[2]!.getBool? } : IxAccount)
   let edits ← (← arrD i "edits").toList.mapM fun e => do
-    let e ← e.getArr?
-    return ((← e[0]!.getNat?), (← e[1]!.getNat?), (← e[2]!.getNat?))
+    match e.getArr? with
+    | .ok e => return Edit.store (← e[0]!.getNat?) (← e[1]!.getNat?) (← e[2]!.getNat?)
+    | .error _ =>
+      let name ← (← e.getObjVal? "sys").getStr?
+      let some sc := Syscall.all.find? (·.name == name) | throw s!"unknown syscall {name}"
+      return Edit.sys sc ((← (← e.getObjVal? "args").getArr?).toList.map fun a => a.getNat?.toOption.getD 0)
   let placements := accts.map (·.2)
   let ix : Instruction :=
     { accounts := accts.map (·.1), program := ← getNat i "program", ixAccounts,

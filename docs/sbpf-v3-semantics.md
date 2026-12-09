@@ -577,8 +577,10 @@ The VM's region list is `[rodata, stack, heap] ++` these (rt/vm.rs:144-160, 78-1
 (`InputRegion.toRegion`): a store to a changeable but shared region fails `map`, runs
 the handler, which points the region at the (unshared) account data and makes it
 mutable, and succeeds (txc/transaction.rs:614-622), so a program cannot tell the two
-apart. Only the host address may change on unsharing (a fresh allocation, 16-aligned
-under the allocators above); the model keeps `hostOff`. `Region.account` is the payload.
+apart. Only the host address may change on unsharing or growth (a fresh allocation,
+16-aligned under the allocators above; an empty account's data is a dangling pointer,
+`hostOff` 1, until it grows): the handler sets `hostOff` to 0 (§4.5.4).
+`Region.account` is the payload.
 
 #### 4.5.4 The access-violation handler (txc/transaction.rs:518-623; sbpf/memory_region.rs:838-879)
 
@@ -607,13 +609,15 @@ growth budget binds) the run ends with an access violation and the account chang
 unobservable, so `Sbpf.accountGrow` only returns growth that makes the access fit.
 Throughout a run that continues, an account's data length is its region's length.
 
-The model runs the handler in `st`/`stx` (`Sbpf.storeH`) and in `translate_mut!`'s
-touch (`Sbpf.touchAccess`). **Open:** `sol_memcpy_`, `sol_memmove_`, `sol_memset_` and
-`sol_memcmp_`'s result (`Sbpf/Syscalls/Mem.lean`) still touch with `map` only, so a
-memory syscall that writes past an account's current data length (into its reserve)
-fails in the model and succeeds in the VM; fixing it means threading the handler's
-state through `memmoveBody` and weakening `Syscall.body_keeps` (`Sbpf/Symbolic.lean`),
-which assumes a successful body keeps the regions.
+The model runs the handler in `st`/`stx` (`Sbpf.storeH`), in `translate_mut!`'s touch
+(`Sbpf.touchAccess`, so every syscall that writes through it) and in the touches of
+`sol_memcpy_`/`sol_memmove_`/`sol_memset_` and `sol_memcmp_`'s result (`Sbpf.sysTouch`,
+`Sbpf/Syscalls/Mem.lean`). A syscall whose touch grew an account and that then fails
+(its source does not translate, say) leaves the grown region in the VM; the run ends
+with the syscall's error, so that is unobservable too. For the proofs, a memory
+syscall's body only grows a region when its destination does not already fit, so
+`Syscall.body_keeps` (`Sbpf/Symbolic.lean`) takes `sysPre` (the destinations fit) and
+keeps its conclusion; the VC generator already has `sysPre`.
 
 #### 4.5.5 Deserialization and the balance check (rt/serialization.rs:612-698; txc/transaction.rs:461-492)
 
@@ -676,13 +680,16 @@ the program or not; executable; shared or not), up to 7 instruction accounts wit
 duplicates and random flags, 0 to 40 bytes of instruction data, and up to 6 stores
 (lamport transfers and changes, data length changes within and past the limits, owner
 changes, data stores within and past the data and the reserve, header bytes, random
-input addresses). The reference runs the real serializer, `MemoryMapping::store` with
+input addresses, memory syscalls). The reference runs the real serializer, `MemoryMapping::store` with
 the real handler, `deserialize_parameters` and `pop`. Compared: the buffer, every
 region (vaddr, length, host mutability, payload, host offset, FNV of the bytes), the
-metadata, `r2`, how many stores succeeded, the regions after them, `resize_delta`
+metadata, `r2`, how many stores succeeded, the regions after them and `resize_delta`
 (unless a store faulted) and the result (the error, or every account's lamports,
-owner, executable flag, data length and data hash). 36 classes (`TARGETS`): each has a
-directed case, and the phase fails unless every one is covered by an agreeing case.
+owner, executable flag, data length and data hash). The stores also include memory syscalls run through their real bodies
+(`sol_memcpy_`, `sol_memmove_`, `sol_memset_`, `sol_memcmp_`'s result) with destinations
+in the data, across its end, in the reserve and past it. 45 classes (`TARGETS`): each
+has a directed case, and the phase fails unless every one is covered by an agreeing
+case.
 `sbpf-difftest --input-only N` runs only this phase.
 
 ---

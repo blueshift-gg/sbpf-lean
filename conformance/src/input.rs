@@ -44,16 +44,24 @@ use std::{
 use serde_json::{json, Value};
 use solana_account::{AccountSharedData, ReadableAccount, WritableAccount};
 use solana_program_runtime::{
-    __private::{Rent, TransactionContext},
+    __private::{Hash, Rent, TransactionContext},
+    execution_budget::{SVMTransactionExecutionBudget, SVMTransactionExecutionCost},
+    invoke_context::{BpfAllocator, EnvironmentConfig, InvokeContext},
+    loaded_programs::{ProgramCacheForTxBatch, ProgramRuntimeEnvironments},
+    memory_context::MemoryContext,
     serialization::{deserialize_parameters, serialize_parameters},
+    sysvar_cache::SysvarCache,
 };
 use solana_pubkey::Pubkey;
 use solana_sbpf::{
     ebpf::{MM_HEAP_START, MM_INPUT_START, MM_RODATA_START, MM_STACK_START},
     memory_region::{MemoryMapping, MemoryRegion},
-    program::SBPFVersion,
+    program::{BuiltinFunctionDefinition, SBPFVersion},
 };
 use solana_sdk_ids::{bpf_loader_upgradeable, native_loader};
+use solana_svm_callback::InvokeContextCallback;
+use solana_svm_feature_set::SVMFeatureSet;
+use solana_syscalls::{SyscallMemcmp, SyscallMemcpy, SyscallMemmove, SyscallMemset};
 use solana_transaction_context::instruction_accounts::InstructionAccount;
 
 use crate::{
@@ -82,8 +90,36 @@ pub struct Acct {
     pub shared: bool,
 }
 
-/// A store of `width` bytes of `value` at `addr`.
-pub type Edit = (u64, u8, u64);
+/// A memory syscall run on the account regions (`Sys`): its name and `r1..r4`.
+pub const MEM_SYSCALLS: [&str; 4] = ["sol_memcpy_", "sol_memmove_", "sol_memset_", "sol_memcmp_"];
+
+/// One step after serialization: a store of `width` bytes of `value` at
+/// `addr` (`Store`, as `st`/`stx` run it), or a memory syscall (`Sys`, an
+/// index into `MEM_SYSCALLS` and `r1..r4`), run through its real body with the
+/// mapping as the VM's memory context.
+#[derive(Clone, Copy, Debug)]
+pub enum Edit {
+    Store(u64, u8, u64),
+    Sys(usize, [u64; 4]),
+}
+
+impl Edit {
+    /// The bytes a successful step writes: `(addr, len)`.
+    pub fn dst(&self) -> (u64, u64) {
+        match *self {
+            Edit::Store(a, w, _) => (a, w as u64),
+            Edit::Sys(3, r) => (r[3], 4),
+            Edit::Sys(_, r) => (r[0], r[2]),
+        }
+    }
+}
+
+/// Stores from `(addr, width, value)` triples.
+fn stores(v: Vec<(u64, u8, u64)>) -> Vec<Edit> {
+    v.into_iter()
+        .map(|(a, w, x)| Edit::Store(a, w, x))
+        .collect()
+}
 
 #[derive(Clone, Debug)]
 pub struct InputCase {
@@ -198,10 +234,37 @@ pub fn reference(case: &InputCase, loaders: &Loaders) -> Reference {
         None,
     )
     .expect("configure");
-    tc.push().expect("push");
+    // The invoke context the instruction runs in (its memory context is the
+    // mapping below, as rt/vm.rs:144-180 sets it); the memory syscalls need it.
+    struct NoStakes;
+    impl InvokeContextCallback for NoStakes {}
+    let feature_set = SVMFeatureSet::all_enabled();
+    let runtime_envs = ProgramRuntimeEnvironments::mock();
+    let sysvars = SysvarCache::default();
+    let mut cache = ProgramCacheForTxBatch::default();
+    let mut ic = InvokeContext::new(
+        &mut tc,
+        &mut cache,
+        EnvironmentConfig::new(
+            Hash::default(),
+            0,
+            false,
+            &NoStakes,
+            &feature_set,
+            &runtime_envs,
+            &sysvars,
+        ),
+        None,
+        SVMTransactionExecutionBudget::new_with_defaults(true),
+        SVMTransactionExecutionCost::default(),
+    );
+    ic.push().expect("push");
     let ser = {
-        let ic = tc.get_current_instruction_context().unwrap();
-        serialize_parameters(&ic, true, true, true)
+        let c = ic
+            .transaction_context
+            .get_current_instruction_context()
+            .unwrap();
+        serialize_parameters(&c, true, true, true)
     };
     let (buf, regions, metas, ix_off) = match ser {
         Err(e) => {
@@ -260,32 +323,56 @@ pub fn reference(case: &InputCase, loaders: &Loaders) -> Reference {
         MemoryRegion::new_empty(MM_HEAP_START),
     ];
     all.extend(regions);
-    let mut mapping = unsafe {
+    let mapping = unsafe {
         MemoryMapping::new_with_access_violation_handler(
             all,
             loaders.exact.get_config(),
             SBPFVersion::V3,
-            tc.access_violation_handler(true, true),
+            ic.transaction_context.access_violation_handler(true, true),
         )
     }
     .expect("mapping");
     let buffer_hex = hex(buf.as_slice());
+    ic.memory_contexts
+        .set_memory_context_abi_v1(MemoryContext::new(
+            BpfAllocator::new(0),
+            metas.clone(),
+            mapping,
+        ))
+        .expect("memory context");
+    ic.compute_meter.mock_set_remaining(1_000_000);
     let mut ok = 0u64;
     let mut fault = false;
-    for &(a, w, v) in &case.edits {
-        let r = match w {
-            1 => mapping.store(v as u8, a),
-            2 => mapping.store(v as u16, a),
-            4 => mapping.store(v as u32, a),
-            _ => mapping.store(v, a),
+    for e in &case.edits {
+        let r = match *e {
+            Edit::Store(a, w, v) => {
+                let m = ic.memory_contexts.memory_mapping_mut().unwrap();
+                match w {
+                    1 => m.store(v as u8, a),
+                    2 => m.store(v as u16, a),
+                    4 => m.store(v as u32, a),
+                    _ => m.store(v, a),
+                }
+                .is_err()
+            }
+            Edit::Sys(k, [a, b, c, d]) => match k {
+                0 => SyscallMemcpy::rust(&mut ic, a, b, c, d, 0).is_err(),
+                1 => SyscallMemmove::rust(&mut ic, a, b, c, d, 0).is_err(),
+                2 => SyscallMemset::rust(&mut ic, a, b, c, d, 0).is_err(),
+                _ => SyscallMemcmp::rust(&mut ic, a, b, c, d, 0).is_err(),
+            },
         };
-        if r.is_err() {
+        if r {
             fault = true;
             break;
         }
         ok += 1;
     }
-    let after: Vec<(u64, u64, bool)> = mapping.get_regions()[3..]
+    let after: Vec<(u64, u64, bool)> = ic
+        .memory_contexts
+        .memory_mapping_mut()
+        .unwrap()
+        .get_regions()[3..]
         .iter()
         .map(|r| {
             let g = r.vm_addr_range();
@@ -296,7 +383,7 @@ pub fn reference(case: &InputCase, loaders: &Loaders) -> Reference {
             )
         })
         .collect();
-    let resize_delta = tc.accounts().resize_delta();
+    let resize_delta = ic.transaction_context.accounts().resize_delta();
     let mut out = json!({
         "buffer": buffer_hex,
         "ix_data": ix_off,
@@ -309,17 +396,23 @@ pub fn reference(case: &InputCase, loaders: &Loaders) -> Reference {
     });
     if !fault {
         let de = {
-            let ic = tc.get_current_instruction_context().unwrap();
-            deserialize_parameters(&ic, true, true, buf.as_slice(), &metas)
+            let c = ic
+                .transaction_context
+                .get_current_instruction_context()
+                .unwrap();
+            deserialize_parameters(&c, true, true, buf.as_slice(), &metas)
         };
-        drop(mapping);
-        let popped = tc.pop();
+        let popped = ic.pop();
         let result = match de.and(popped) {
             Err(e) => json!({ "error": format!("{e:?}") }),
             Ok(()) => {
                 let accts: Vec<Value> = (0..accts.len())
                     .map(|i| {
-                        let a = tc.accounts().try_borrow(i as u16).unwrap();
+                        let a = ic
+                            .transaction_context
+                            .accounts()
+                            .try_borrow(i as u16)
+                            .unwrap();
                         json!([
                             a.lamports(),
                             hex(a.owner().as_ref()),
@@ -334,6 +427,7 @@ pub fn reference(case: &InputCase, loaders: &Loaders) -> Reference {
         };
         out["result"] = result;
     }
+    drop(ic);
     drop(keep);
     drop(buf);
     Reference {
@@ -357,7 +451,10 @@ pub fn request(case: &InputCase, host_offs: &BTreeMap<usize, u64>) -> Value {
         "program": 1,
         "ix": case.ix.iter().map(|&(i, s, w)| json!([i, s, w])).collect::<Vec<_>>(),
         "data": hex(&case.data),
-        "edits": case.edits.iter().map(|&(a, w, v)| json!([a, w, v])).collect::<Vec<_>>(),
+        "edits": case.edits.iter().map(|e| match *e {
+            Edit::Store(a, w, v) => json!([a, w, v]),
+            Edit::Sys(k, r) => json!({"sys": MEM_SYSCALLS[k], "args": r}),
+        }).collect::<Vec<_>>(),
     }})
 }
 
@@ -378,8 +475,9 @@ pub fn compare(r: &Value, m: &Value) -> Vec<String> {
     ];
     for k in keys {
         // The handler's bookkeeping when the run ended in a fault is
-        // unobservable (the instruction fails): see Sbpf.accountGrow.
-        if k == "resize_delta" && r.get("fault") == Some(&json!(true)) {
+        // unobservable (the instruction fails): see Sbpf.accountGrow. A syscall whose touch grew an account and then failed leaves the
+        // grown region behind in the VM, equally unobservable.
+        if (k == "resize_delta" || k == "regions_after") && r.get("fault") == Some(&json!(true)) {
             continue;
         }
         let (a, b) = (r.get(k), m.get(k));
@@ -436,6 +534,15 @@ pub const TARGETS: &[&str] = &[
     "error:ExternalAccountDataModified",
     "error:ModifiedProgramId",
     "error:UnbalancedInstruction",
+    "syscall:data",
+    "syscall:memcpy-grow",
+    "syscall:memmove-grow",
+    "syscall:memset-grow",
+    "syscall:memcmp-grow",
+    "syscall:partial",
+    "syscall:fault-beyond-reserve",
+    "syscall:fault-readonly-data",
+    "syscall:fault-max-len",
 ];
 
 /// The classes the reference outcome of `case` exercised.
@@ -502,7 +609,44 @@ pub fn classify(case: &InputCase, r: &Reference) -> BTreeSet<&'static str> {
         .map(|k| (r.metas[k][5], r.metas[k][1], case.ix[k].0 as usize))
         .collect();
     let in_data = |a: u64| datas.iter().find(|d| a >= d.0 && a < d.0 + d.1 + GROWTH);
-    for (n, &(a, w, _)) in case.edits.iter().enumerate() {
+    for (n, e) in case.edits.iter().enumerate() {
+        let (a, w) = e.dst();
+        if let Edit::Sys(k, _) = *e {
+            // a memory syscall: where its destination went
+            let Some(&(start, len, i)) = in_data(a) else {
+                continue;
+            };
+            let end = a + w - start;
+            if n < ok && w > 0 {
+                if end > len {
+                    c.insert(
+                        [
+                            "syscall:memcpy-grow",
+                            "syscall:memmove-grow",
+                            "syscall:memset-grow",
+                            "syscall:memcmp-grow",
+                        ][k],
+                    );
+                    if a < start + len {
+                        c.insert("syscall:partial");
+                    }
+                } else {
+                    c.insert("syscall:data");
+                }
+            } else if n == ok {
+                let ia = case.ix.iter().find(|x| x.0 as usize == i).unwrap();
+                let changeable = ia.2 && accts[i].owner == PROGRAM_ID;
+                if !changeable {
+                    c.insert("syscall:fault-readonly-data");
+                } else if end > len + GROWTH {
+                    c.insert("syscall:fault-beyond-reserve");
+                } else if end > MAX_LEN {
+                    c.insert("syscall:fault-max-len");
+                }
+            }
+            continue;
+        }
+        let w = w as u8;
         if n < ok {
             match in_data(a) {
                 Some(&(start, len, i)) => {
@@ -631,7 +775,7 @@ fn put(edits: &mut Vec<Edit>, addr: u64, bytes: &[u8]) {
         let w = if bytes.len() - k >= 8 { 8 } else { 1 };
         let mut v = [0u8; 8];
         v[..w].copy_from_slice(&bytes[k..k + w]);
-        edits.push((addr + k as u64, w as u8, u64::from_le_bytes(v)));
+        edits.push(Edit::Store(addr + k as u64, w as u8, u64::from_le_bytes(v)));
         k += w;
     }
 }
@@ -648,23 +792,43 @@ fn random_edits(rng: &mut Rng, case: &InputCase, metas: &[[u64; 6]]) -> Vec<Edit
         if nondup.is_empty() || rng.chance(1, 12) {
             // anywhere in the input area
             let a = MM_INPUT_START + rng.below(0x8000);
-            e.push((a, rng.pick(&[1, 2, 4, 8]), rng.next()));
+            e.push(Edit::Store(a, rng.pick(&[1, 2, 4, 8]), rng.next()));
             continue;
         }
         let k = nondup[rng.below(nondup.len() as u64) as usize];
         let m = metas[k];
         let a = &accts[case.ix[k].0 as usize];
         let len = m[1];
-        match rng.below(9) {
+        match rng.below(12) {
+            9..=11 => {
+                // a memory syscall whose destination is in the data, the reserve
+                // or across their ends; the source is the key, the owner or data
+                let kind = rng.below(4) as usize;
+                let off = match rng.below(4) {
+                    0 => rng.below(len + 1),
+                    1 => len.saturating_sub(rng.below(8)),
+                    2 => len + rng.below(GROWTH),
+                    _ => len + GROWTH - rng.below(16),
+                };
+                let n = rng.pick(&[0, 1, 4, 8, 13, 32, 64]);
+                let dst = m[5] + off;
+                let src = rng.pick(&[m[2], m[4], m[5]]);
+                let args = match kind {
+                    2 => [dst, rng.next() & 0xff, n, 0],
+                    3 => [m[2], m[4], n.min(32), m[5] + (off & !3)],
+                    _ => [dst, src, n, 0],
+                };
+                e.push(Edit::Sys(kind, args));
+            }
             0 => {
                 // transfer to another account
                 let k2 = nondup[rng.below(nondup.len() as u64) as usize];
                 let b = &accts[case.ix[k2].0 as usize];
                 let x = rng.below(a.lamports.min(1000) + 1);
-                e.push((m[3], 8, a.lamports - x));
-                e.push((metas[k2][3], 8, b.lamports.wrapping_add(x)));
+                e.push(Edit::Store(m[3], 8, a.lamports - x));
+                e.push(Edit::Store(metas[k2][3], 8, b.lamports.wrapping_add(x)));
             }
-            1 => e.push((m[3], 8, {
+            1 => e.push(Edit::Store(m[3], 8, {
                 let r = rng.next();
                 rng.pick(&[a.lamports.wrapping_add(1), a.lamports.wrapping_sub(1), r])
             })),
@@ -677,7 +841,7 @@ fn random_edits(rng: &mut Rng, case: &InputCase, metas: &[[u64; 6]]) -> Vec<Edit
                     4 => len + GROWTH,
                     _ => MAX_LEN + 1,
                 };
-                e.push((m[3] + 8, 8, post));
+                e.push(Edit::Store(m[3] + 8, 8, post));
             }
             3 => {
                 let o = match rng.below(3) {
@@ -689,20 +853,20 @@ fn random_edits(rng: &mut Rng, case: &InputCase, metas: &[[u64; 6]]) -> Vec<Edit
             }
             4 | 5 if len > 0 => {
                 let w = rng.pick(&[1u8, 2, 4, 8]);
-                e.push((m[5] + rng.below(len), w, rng.next()));
+                e.push(Edit::Store(m[5] + rng.below(len), w, rng.next()));
             }
             6 => {
                 // beyond the data: grows a changeable account, may pass the reserve
                 let off = len + rng.below(GROWTH + 9);
-                e.push((m[5] + off, rng.pick(&[1, 2, 4, 8]), rng.next()));
+                e.push(Edit::Store(m[5] + off, rng.pick(&[1, 2, 4, 8]), rng.next()));
             }
             7 => {
                 // zero the data and shrink it to 0
-                e.push((m[3] + 8, 8, 0));
+                e.push(Edit::Store(m[3] + 8, 8, 0));
             }
             _ => {
                 // flags, key (ignored by deserialization)
-                e.push((m[0] + rng.below(48), 1, rng.next()));
+                e.push(Edit::Store(m[0] + rng.below(48), 1, rng.next()));
             }
         }
     }
@@ -794,43 +958,65 @@ pub fn sweep_case(t: &str, loaders: &Loaders) -> InputCase {
         }
         "data:large" => c.accounts[1].len = 30000,
         "store:header" | "result:lamports" => {
-            c.edits = vec![(lam(0), 8, 990), (lam(1), 8, 1010)];
+            c.edits = stores(vec![(lam(0), 8, 990), (lam(1), 8, 1010)]);
         }
-        "store:data" => c.edits = vec![(data(0) + 3, 4, 0xdead_beef)],
-        "store:grow" => c.edits = vec![(data(0) + 20, 8, 7), (lam(0) + 8, 8, 48)],
-        "result:extend" => c.edits = vec![(lam(0) + 8, 8, 13 + 20)],
+        "store:data" => c.edits = stores(vec![(data(0) + 3, 4, 0xdead_beef)]),
+        "store:grow" => c.edits = stores(vec![(data(0) + 20, 8, 7), (lam(0) + 8, 8, 48)]),
+        "result:extend" => c.edits = stores(vec![(lam(0) + 8, 8, 13 + 20)]),
         "region:foreign-writable" => c.ix[2].2 = true,
-        "store:grow-shared" => c.edits = vec![(data(1) + 16, 1, 7), (lam(1) + 8, 8, 17)],
-        "store:fault-readonly-data" => c.edits = vec![(data(2), 1, 1)],
-        "store:fault-beyond-reserve" => c.edits = vec![(data(0) + 13 + GROWTH - 4, 8, 1)],
+        "store:grow-shared" => c.edits = stores(vec![(data(1) + 16, 1, 7), (lam(1) + 8, 8, 17)]),
+        "store:fault-readonly-data" => c.edits = stores(vec![(data(2), 1, 1)]),
+        "store:fault-beyond-reserve" => c.edits = stores(vec![(data(0) + 13 + GROWTH - 4, 8, 1)]),
         "store:fault-max-len" => {
             c.accounts[0].len = MAX_LEN as usize - 16;
             let m = metas_of(&c, loaders);
-            c.edits = vec![(m[0][5] + MAX_LEN - 16 + 100, 8, 1)];
+            c.edits = stores(vec![(m[0][5] + MAX_LEN - 16 + 100, 8, 1)]);
         }
-        "store:fault-other" => c.edits = vec![(MM_INPUT_START - 8, 8, 1)],
-        "result:shrink" => c.edits = vec![(lam(0) + 8, 8, 2)],
+        "store:fault-other" => c.edits = stores(vec![(MM_INPUT_START - 8, 8, 1)]),
+        "result:shrink" => c.edits = stores(vec![(lam(0) + 8, 8, 2)]),
         "result:owner" => {
             c.accounts[0].data.clear();
             put(&mut c.edits, m[0][4], &[7; 32]);
         }
-        "error:ExternalAccountLamportSpend" => c.edits = vec![(lam(2), 8, 1)],
+        "error:ExternalAccountLamportSpend" => c.edits = stores(vec![(lam(2), 8, 1)]),
         "error:ReadonlyLamportChange" => {
             c.ix[2] = (4, false, false);
             c.accounts[2].owner = PROGRAM_ID;
-            c.edits = vec![(lam(2), 8, 1001)];
+            c.edits = stores(vec![(lam(2), 8, 1001)]);
         }
-        "error:InvalidRealloc" => c.edits = vec![(lam(0) + 8, 8, 13 + GROWTH + 1)],
+        "error:InvalidRealloc" => c.edits = stores(vec![(lam(0) + 8, 8, 13 + GROWTH + 1)]),
         "error:ReadonlyDataModified" => {
             c.ix[2] = (4, false, false);
-            c.edits = vec![(lam(2) + 8, 8, 4)];
+            c.edits = stores(vec![(lam(2) + 8, 8, 4)]);
         }
         "error:ExternalAccountDataModified" => {
             c.ix[2] = (4, false, true);
-            c.edits = vec![(lam(2) + 8, 8, 4)];
+            c.edits = stores(vec![(lam(2) + 8, 8, 4)]);
         }
         "error:ModifiedProgramId" => put(&mut c.edits, m[0][4], &[7; 32]),
-        "error:UnbalancedInstruction" => c.edits = vec![(lam(0), 8, 999)],
+        // account 0: 13 bytes, changeable; account 2: read-only
+        "syscall:data" => c.edits = vec![Edit::Sys(2, [data(0) + 1, 0x5a, 8, 0])],
+        "syscall:memcpy-grow" | "syscall:partial" => {
+            c.edits = vec![Edit::Sys(0, [data(0) + 9, m[0][2], 32, 0])]
+        }
+        "syscall:memmove-grow" => c.edits = vec![Edit::Sys(1, [data(0) + 100, data(0), 13, 0])],
+        "syscall:memset-grow" => {
+            c.edits = vec![
+                Edit::Sys(2, [data(0) + 13, 0x77, 100, 0]),
+                Edit::Store(lam(0) + 8, 8, 113),
+            ]
+        }
+        "syscall:memcmp-grow" => c.edits = vec![Edit::Sys(3, [m[0][2], m[0][4], 32, data(0) + 16])],
+        "syscall:fault-beyond-reserve" => {
+            c.edits = vec![Edit::Sys(2, [data(0) + 13 + GROWTH - 8, 1, 16, 0])]
+        }
+        "syscall:fault-readonly-data" => c.edits = vec![Edit::Sys(2, [data(2), 1, 2, 0])],
+        "syscall:fault-max-len" => {
+            c.accounts[0].len = MAX_LEN as usize - 16;
+            let m = metas_of(&c, loaders);
+            c.edits = vec![Edit::Sys(2, [m[0][5] + MAX_LEN - 32, 1, 64, 0])];
+        }
+        "error:UnbalancedInstruction" => c.edits = stores(vec![(lam(0), 8, 999)]),
         _ => {}
     }
     c
