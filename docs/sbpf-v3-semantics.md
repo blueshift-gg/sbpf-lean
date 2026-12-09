@@ -866,7 +866,139 @@ difftest's generator never calls these syscalls.
 | B | `Hash.lean` | `sol_sha256`, `sol_keccak256`, `sol_blake3`, `sol_sha512` |
 | B | `Pda.lean` | `sol_create_program_address`, `sol_try_find_program_address` |
 | C | `Curve.lean` | `sol_secp256k1_recover`, `sol_curve_validate_point`, `sol_curve_group_op`, `sol_curve_multiscalar_mul`, `sol_curve_decompress`, `sol_curve_pairing_map`, `sol_alt_bn128_group_op`, `sol_alt_bn128_compression`, `sol_big_mod_exp`, `sol_poseidon` |
-| D | `Cpi.lean` | `sol_invoke_signed_c`, `sol_invoke_signed_rust` |
+| D | `Cpi.lean` | modelled: §6.18 |
+
+### 6.18 Cross-program invocation (rt/cpi.rs, sys/cpi.rs; `Sbpf/Syscalls/Cpi.lean`)
+
+`sol_invoke_signed_c` and `sol_invoke_signed_rust` (sys/cpi.rs:11-86) both run
+`cpi_common` (rt/cpi.rs:773-892); they differ only in the layouts they translate. Under
+`SVMFeatureSet::all_enabled()` the three feature flags that shape it are all on:
+`syscall_parameter_address_restrictions`, `virtual_address_space_adjustments` and
+`account_data_direct_mapping` (fs/lib.rs:60-62); `check_aligned` is true (the caller is
+not owned by the deprecated loader). The model is the **caller side**, exact; the
+**callee** is an oracle (below).
+
+**Steps, in source order** (every failure is a `SyscallError` that keeps the meter as it
+is; only the charges move it):
+
+1. Charge `invoke_units = 946` (rt/execution_budget.rs:21).
+2. Translate the instruction.
+   - Rust (rt/cpi.rs:538-601): `StableInstruction` (80 bytes, align 8: `accounts` and
+     `data` as `StableVec {addr, cap, len}`, then `program_id`), the `AccountMeta` slice
+     (34 bytes each, align 1: pubkey, is_signer, is_writable; `repr(C)`), the data slice.
+   - C (rt/cpi.rs:676-742): `SolInstruction` (40 bytes, align 8: program_id_addr,
+     accounts_addr, accounts_len, data_addr, data_len), the program id (32 bytes, align
+     1), the `SolAccountMeta` slice (16 bytes, align 8: pubkey_addr, **is_writable,
+     is_signer**), the data slice.
+   - Then `check_instruction_size`: at most 255 metas (`MAX_ACCOUNTS_PER_INSTRUCTION`) and
+     10 240 data bytes; then **charge** `data_len / 250 + (metas × 34) / 250`; then per
+     meta its two flag bytes must be 0 or 1 (`InvalidArgument`), and in C its pubkey is
+     translated (32 bytes, align 1) right after its check.
+3. `translate_signers` (rt/cpi.rs:631-674), no charge: with `signers_len > 0`, the
+   `VmSlice<VmSlice<u8>>` slice (16 bytes, align 8), at most 16 signers
+   (`TooManySigners`); per signer its seed slice, at most 16 seeds
+   (`MaxSeedLengthExceeded`), each seed's bytes, then
+   `create_program_address(seeds, caller_program_id)` (a seed above 32 bytes or an
+   ed25519 point: `BadSeeds`), signer by signer. The model's SHA-256 and curve check are
+   `Sbpf/Syscalls/Cpi/Pda.lean` (group B models the same for `sol_sha256` /
+   `sol_create_program_address`; to dedupe on merge).
+4. `check_authorized_program` (rt/cpi.rs:159-187): not the native loader, BPF loader,
+   deprecated loader, nor the upgradeable loader except its upgrade (3), set-authority
+   (4), set-authority-checked (7) and close (5) instructions; not a precompile
+   (`InvokeContextCallback::is_precompile`, false in the mock: `CpiEnv.precompiles`).
+5. `prepare_next_cpi_instruction` (rt/invoke_context.rs:349-485): each meta's key must
+   be a transaction account (else log `Instruction references an unknown account <key>`,
+   `MissingAccount`); a repeated account gets the union of the flags of all its metas
+   (every occurrence); for each first occurrence in order, it must be a caller
+   instruction account (`MissingAccount`, no log), and neither writable unless writable
+   in the caller (log `<key>'s writable privilege escalated`) nor signer unless signer in
+   the caller or a derived signer (log `<key>'s signer privilege escalated`), both
+   `PrivilegeEscalation`; then the program must be a caller instruction account (log
+   `Unknown program <id>`, `MissingAccount`). Keys are base 58.
+6. Translate the account infos (rt/cpi.rs:901-1106): `addr + len × size` (saturating;
+   48 bytes Rust, 56 bytes C) must lie below `MM_INPUT_START` (`InvalidPointer`); the
+   slice (align 8); at most 255 infos; **charge** `len × 80 / 250` (SIMD-0339); each
+   info's key (32 bytes). Then for each callee account that is not a repeat: an
+   executable one is **charged** `data_len / 250` and skipped; otherwise the first info
+   with its key (none: log `Instruction references an unknown account`,
+   `MissingAccount`), its serialized metadata (none: log `Internal error: index mismatch
+   for account`, `MissingAccount`), then:
+   - Rust `AccountInfo` (rt/cpi.rs:272-406; key ptr, lamports `Rc`, data `Rc`, owner
+     ptr, …): key and owner pointers must equal the serialized addresses (log
+     ``Invalid account info pointer `key': 0x… != 0x…``, `InvalidPointer`); the lamports
+     `RefCell` value is at the `Rc` + 24 (strong, weak, borrow flag): it is translated as
+     a `u64` (align 8), must lie below the input region (`InvalidPointer`, no log), and
+     its value must be the serialized lamports address (log); that address is translated
+     for store (align 8), and the owner for store (align 1). The data `RefCell` value
+     (`Rc` + 24) must lie below the input region (no log), is translated as `&[u8]` (16
+     bytes, align 8), its pointer must be the serialized data address (log); the length
+     field 8 bytes further must lie below the input region and is translated for store
+     **without** the alignment check.
+   - C `SolAccountInfo` (rt/cpi.rs:408-536): key, owner, lamports and data addresses
+     must equal the serialized ones (in that order, logged); lamports and owner are
+     translated for store; the `data_len` field (info + 16) must lie below the input
+     region and is translated for store without the alignment check.
+   - `get_serialized_data` (rt/cpi.rs:216-270): the length in the info may not exceed
+     `original_data_len + 10 240` (`InvalidRealloc`, no log); with direct mapping nothing
+     else is translated.
+   - **Charge** the length in the info `/ 250`.
+7. `update_callee_account` (rt/cpi.rs:1108-1177) per translated account, through the
+   **caller's** instruction account (its flags; "owned" means owned by the caller
+   program): lamports from the caller's memory (`set_lamports`: a decrease needs
+   ownership, `ExternalAccountLamportSpend`; any change needs writable,
+   `ReadonlyLamportChange`); a different length in the info (`set_data_length`: at most
+   10 MiB, the transaction's growth at most 20 MiB, then writable
+   `ReadonlyDataModified` and owned `ExternalAccountDataModified`; zero-filled); a
+   different owner in memory (`set_owner`: owned, writable, data all zero, else
+   `ModifiedProgramId`). With direct mapping no data is copied: the caller's data region
+   is the account's buffer. A length or owner change, or the callee account being
+   writable, makes the region be replaced after the call.
+8. `process_instruction` (rt/invoke_context.rs:603-616): `push` (rt/invoke_context.rs:
+   275-306, txc/transaction.rs:407-459): reentrancy (the callee program on the stack and
+   not the caller: `ReentrancyNotAllowed`), the transaction's lamports must balance
+   (`UnbalancedInstruction`), `next_top_level + cpis < 64` (trace capacity), then the
+   nesting level must be below 9 (`CallDepth`); the callee; `pop` (lamports balanced).
+9. `update_caller_account` (rt/cpi.rs:1235-1329) for the accounts writable in the
+   callee: write the account's lamports and owner into the caller's memory; a length
+   above `original + 10 240` fails (log `Account data size realloc limited to 10240 in
+   inner instructions`, `InvalidRealloc`); a changed length is written to the info's
+   length field and to the serialized length 8 bytes before the data (translated for
+   store, align 8).
+10. `update_caller_account_region` (rt/cpi.rs:1179-1233) for the flagged accounts: the
+    region holding the data address is replaced by one at the same start on the
+    account's buffer, of the data's length, writable iff the caller may change the data
+    (`create_memory_region_of_account`, rt/serialization.rs:56-70); it may not reach the
+    next region (`InvalidMemoryRegion`, sbpf/memory_region.rs:961-984). Return 0.
+
+**The callee oracle.** `process_executable_chain` of the `k`-th invocation is
+`CpiEnv.callees[k]` (`Sbpf/Env/Cpi.lean`): what the real callee saw on entry (program,
+stack height, instruction accounts with their flags, data, every transaction account)
+and did (success, consumed CUs, the messages it logged including `Program … invoke [h]`
+and `Program … success` / `failed: …`, return data, every account after it). The model
+checks the entry against its own caller-side state, and fails as `unmodelled` (a status
+mismatch in the difftest) if they differ or the entry is missing, so the caller side's
+effect on the callee is compared too. Its logs survive a failure.
+
+**Assumptions (shared with the input layout, group E).** The caller's account data
+regions map the accounts' buffers (`CpiEnv.bindings`), as `serialize_parameters` builds
+them with direct mapping; the serialized metadata (`accounts_metadata`) is an input
+(`CpiEnv.metas`). The model reads the bound regions back into the accounts at each CPI
+and writes the accounts into the replaced regions. Not modelled: the transaction
+context's access-violation handler (a store past a writable account's region grows the
+account; `Sbpf.translate` ignores region payloads), shared (copy-on-write) account
+buffers (`is_shared()` is false: accounts are not loaded from a database), and the
+instructions sysvar (`push` updates it if present). Account data buffers are taken to be
+16-aligned on the host (`Region.hostOff = 0`).
+
+**Differential test** (`conformance/src/syscalls/cpi.rs`): the callee is a real builtin
+(`Callee`, registered in the mock `InvokeContext`'s program cache) running a script of
+`BorrowedInstructionAccount` operations; it records the oracle. The data regions are
+created with the real `create_memory_region_of_account`; their final contents, lengths
+and writability are compared. Coverage: 78 classes for the C ABI and 80 for the Rust
+one (success variants, every limit, translation failure, pointer check, privilege and
+account error, push/callee/pop failure, write-back failure, and the budget classes per
+charge) through the sweep, 200 deep randomized cases in `tests/regressions/cpi/`, and
+random calls in generated programs.
 
 ---
 
