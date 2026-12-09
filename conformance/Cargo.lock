@@ -1383,6 +1383,7 @@ name = "sbpf-lean-conformance"
 version = "0.1.0"
 dependencies = [
  "libsecp256k1",
+ "num-bigint",
  "serde",
  "serde_json",
  "solana-account",

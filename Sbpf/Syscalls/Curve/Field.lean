@@ -173,4 +173,83 @@ def mul (k : Nat) (q : Pt α) : Pt α := mulAux F k q .inf
 
 end Pt
 
+/-! ## Jacobian coordinates (scalar multiplication without an inversion per step) -/
+
+/-- `(X, Y, Z)` for the affine point `(X / Z², Y / Z³)`; `Z = 0` is the identity. -/
+abbrev Jac (α : Type) := α × α × α
+
+namespace Jac
+
+variable {α : Type} (F : FieldOps α)
+
+def ofPt : Pt α → Jac α
+  | .inf => (F.one, F.one, F.zero)
+  | .pt x y => (x, y, F.one)
+
+def isInf (q : Jac α) : Bool := F.eq q.2.2 F.zero
+
+def toPt (q : Jac α) : Pt α :=
+  if isInf F q then .inf else
+  let zi := F.inv q.2.2
+  let zi2 := F.mul zi zi
+  .pt (F.mul q.1 zi2) (F.mul q.2.1 (F.mul zi2 zi))
+
+/-- Doubling (`dbl-2009-l`, `a = 0`). -/
+def dbl (q : Jac α) : Jac α :=
+  let (x, y, z) := q
+  if isInf F q || F.eq y F.zero then ofPt F .inf else
+  let a := F.mul x x
+  let b := F.mul y y
+  let c := F.mul b b
+  let xb := F.add x b
+  let d0 := F.sub (F.sub (F.mul xb xb) a) c
+  let d := F.add d0 d0
+  let e := F.add a (F.add a a)
+  let f := F.mul e e
+  let x3 := F.sub f (F.add d d)
+  let c8 := F.add c c
+  let c8 := F.add c8 c8
+  let c8 := F.add c8 c8
+  let y3 := F.sub (F.mul e (F.sub d x3)) c8
+  let yz := F.mul y z
+  (x3, y3, F.add yz yz)
+
+/-- The group law (`add-2007-bl`, with the identity and doubling cases). -/
+def add (q r : Jac α) : Jac α :=
+  if isInf F q then r else if isInf F r then q else
+  let (x1, y1, z1) := q
+  let (x2, y2, z2) := r
+  let z1z1 := F.mul z1 z1
+  let z2z2 := F.mul z2 z2
+  let u1 := F.mul x1 z2z2
+  let u2 := F.mul x2 z1z1
+  let s1 := F.mul y1 (F.mul z2 z2z2)
+  let s2 := F.mul y2 (F.mul z1 z1z1)
+  if F.eq u1 u2 then
+    if F.eq s1 s2 then dbl F q else ofPt F .inf
+  else
+  let h := F.sub u2 u1
+  let h2 := F.add h h
+  let i := F.mul h2 h2
+  let j := F.mul h i
+  let rr := F.add (F.sub s2 s1) (F.sub s2 s1)
+  let v := F.mul u1 i
+  let x3 := F.sub (F.sub (F.mul rr rr) j) (F.add v v)
+  let s1j := F.mul s1 j
+  let y3 := F.sub (F.mul rr (F.sub v x3)) (F.add s1j s1j)
+  let zs := F.add z1 z2
+  (x3, y3, F.mul (F.sub (F.sub (F.mul zs zs) z1z1) z2z2) h)
+
+def mulAux (k : Nat) (q acc : Jac α) : Jac α :=
+  if _h : k = 0 then acc
+  else mulAux (k / 2) (dbl F q) (if k % 2 = 1 then add F acc q else acc)
+termination_by k
+decreasing_by omega
+
+end Jac
+
+/-- `k · P`, computed in Jacobian coordinates (the same point as `Pt.mul`). -/
+def Pt.mulJ {α : Type} (F : FieldOps α) (k : Nat) (q : Pt α) : Pt α :=
+  Jac.toPt F (Jac.mulAux F k (Jac.ofPt F q) (Jac.ofPt F .inf))
+
 end Sbpf.Crypto

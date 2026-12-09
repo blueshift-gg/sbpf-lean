@@ -317,18 +317,7 @@ impl Model {
         if self.sent.insert(prog.text_id.clone()) {
             msg["text"] = json!(hexser::encode(&prog.text));
         }
-        // The curve oracle (`crate::syscalls::curve::answer_misses`): answer the
-        // queries the model could not, and run again until it has every answer.
-        let mut v = self.request(&msg)?;
-        for _ in 0..64 {
-            let answers = crate::syscalls::curve::answer_misses(&v);
-            if answers.is_empty() {
-                break;
-            }
-            crate::syscalls::curve::add_answers(&mut msg["env"]["curve"], answers);
-            v = self.request(&msg)?;
-        }
-        Ok(v)
+        self.request(&msg)
     }
 
     /// Send one line to `sbpf-run` and read its answer.

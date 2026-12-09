@@ -1,6 +1,8 @@
 import Sbpf.Syscalls.Basic
 import Sbpf.Syscalls.Curve.Ed25519
 import Sbpf.Syscalls.Curve.Bn254
+import Sbpf.Syscalls.Curve.Bls12381
+import Sbpf.Syscalls.Curve.Poseidon
 import Sbpf.Syscalls.Curve.Secp256k1
 import Sbpf.Syscalls.Curve.BigModExp
 
@@ -15,27 +17,16 @@ the alt_bn128 little-endian and G2 operations are enabled and `abort_on_invalid_
 is on, so an unknown curve id or operation is a `SyscallError` (`InvalidAttribute`)
 everywhere, never `r0 = 1`.
 
-## What is concrete and what is an oracle
+## Everything is concrete
 
-Concrete (computed here, `Sbpf/Syscalls/Curve/*.lean`): the costs, the dispatch, every
-translation in source order, the length checks, `r0` and the writes of every syscall;
-and the mathematics of big-integer modular exponentiation, Curve25519 Edwards and
-Ristretto (validation, add, sub, mul, multiscalar mul), secp256k1 recovery, and bn254
-G1/G2 parsing, validation (incl. the G2 subgroup), addition, multiplication,
-compression and decompression.
-
-Oracle (`CurveEnv.oracle`, a table keyed by primitive name and exact input bytes; a
-missing answer reads as failure and is recorded in `CurveState.misses`):
-
-| primitive | input | answer |
-|---|---|---|
-| `bn254_pairing_{be,le}` | the whole input (a non-empty multiple of 192 bytes whose points the model has already validated) | the 32-byte result |
-| `bls12_381_g{1,2}_validate_{be,le}` | the point (96 / 192 bytes) | `[]` if valid |
-| `bls12_381_g{1,2}_{add,sub}_{be,le}` | left ‖ right point | the point |
-| `bls12_381_g{1,2}_mul_{be,le}` | scalar (32) ‖ point | the point |
-| `bls12_381_g{1,2}_decompress_{be,le}` | the compressed point (48 / 96 bytes) | the point (96 / 192) |
-| `bls12_381_pairing_{be,le}` | the `n` G1 points ‖ the `n` G2 points | the 576-byte Gt element |
-| `poseidon_{be,le}` | each input as 8-byte LE length ‖ bytes | the 32-byte hash |
+Computed here (`Sbpf/Syscalls/Curve/*.lean`): the costs, the dispatch, every translation
+in source order, the length checks, `r0` and the writes of every syscall; and the
+mathematics of big-integer modular exponentiation (`BigModExp`), Curve25519 Edwards and
+Ristretto (`Ed25519`), secp256k1 recovery (`Secp256k1`), bn254 G1/G2 parsing,
+validation, addition, multiplication, compression, decompression and the pairing check
+(`Bn254`, `Pairing`), every BLS12-381 operation — validation, add, sub, mul,
+decompression, the pairing map — with the crate's input checks (`Bls12381`), and the
+Poseidon hash with its parameters (`Poseidon`).
 -/
 
 namespace Sbpf
@@ -103,20 +94,7 @@ def blsGroup (id : Nat) : Option (Bool × Bool) :=
   else if id = 6 then some (true, false) else if id = 6 + endianBit then some (true, true)
   else none
 
-def endianTag (be : Bool) : String := if be then "be" else "le"
-
-def blsName (g2 : Bool) (op : String) (be : Bool) : String :=
-  s!"bls12_381_{if g2 then "g2" else "g1"}_{op}_{endianTag be}"
-
 /-! ## Helpers -/
-
-/-- Ask the oracle (see the module doc). -/
-def oracle (name : String) (input : Bytes) : SysM (Option Bytes) := fun s =>
-  match s.env.curve.oracle.find? (fun e => e.1 == name && e.2.1 == input) with
-  | some e => .ok (e.2.2, s)
-  | none =>
-    .ok (none, { s with sys := { s.sys with curve :=
-      { s.sys.curve with misses := s.sys.curve.misses ++ [(name, input)] } } })
 
 /-- Translate `&T` of `size` bytes (alignment 1) for load and read it. -/
 def load (addr : BitVec 64) (size : Nat) : SysM Bytes := do
@@ -169,8 +147,8 @@ def secp256k1Recover : SyscallImpl where
 /-- `sol_curve_validate_point(curve, point)` (sys/lib.rs:979-1115): Edwards (0) and
 Ristretto (1): charge 159 / 169, translate the 32-byte point, return 0 if it decodes
 else 1; BLS12-381 G1/G2 (5, 6, `| 0x80` big-endian): charge 1 565 / 1 968, translate the
-96 / 192-byte point, return 0 if the oracle says valid else 1; any other id fails
-before charging. -/
+96 / 192-byte point, return 0 if it is valid (`Bls12381.validate`: encoding, curve,
+subgroup) else 1; any other id fails before charging. -/
 def curveValidatePoint : SyscallImpl where
   exec := do
     let curve := (← arg 1).toNat
@@ -184,8 +162,7 @@ def curveValidatePoint : SyscallImpl where
       | some (g2, be) =>
         consume (blsValidateCost g2)
         let a ← load pt (blsPointSize g2)
-        let v ← oracle (blsName g2 "validate" be) a
-        ret (if v.isSome then 0 else 1)
+        ret (if Bls12381.validate g2 be a then 0 else 1)
       | none => sysFail
 
 /-! ## `sol_curve_group_op` -/
@@ -202,8 +179,8 @@ def groupOpCase (cost lsize rsize : Nat) (l r res : BitVec 64)
 /-- `sol_curve_group_op(curve, op, left, right, result)` (sys/lib.rs:1215-1707):
 operations add (0), sub (1), mul (2; left is the 32-byte scalar, right the point).
 Edwards / Ristretto: charge 473 / 521, 475 / 519, 2 177 / 2 208, compute
-(`Crypto.Ed25519`); BLS12-381 G1 / G2: charge 128 / 203, 129 / 204, 4 627 / 8 255, ask
-the oracle. `None` returns 1 (nothing written); otherwise the point is written
+(`Crypto.Ed25519`); BLS12-381 G1 / G2: charge 128 / 203, 129 / 204, 4 627 / 8 255,
+compute (`Crypto.Bls12381`). `None` returns 1 (nothing written); otherwise the point is written
 through `translate_mut!` and 0 returned. An unknown curve or operation fails before
 charging. -/
 def curveGroupOp : SyscallImpl where
@@ -228,10 +205,13 @@ def curveGroupOp : SyscallImpl where
     else match blsGroup curve with
       | some (g2, be) =>
         let n := blsPointSize g2
-        let q := fun (name : String) (a b : Bytes) => oracle (blsName g2 name be) (a ++ b)
-        if op = 0 then groupOpCase (blsAddCost g2) n n l r res (q "add")
-        else if op = 1 then groupOpCase (blsSubCost g2) n n l r res (q "sub")
-        else if op = 2 then groupOpCase (blsMulCost g2) blsScalarSize n l r res (q "mul")
+        if op = 0 then
+          groupOpCase (blsAddCost g2) n n l r res fun a b => pure (Bls12381.addSub g2 false be a b)
+        else if op = 1 then
+          groupOpCase (blsSubCost g2) n n l r res fun a b => pure (Bls12381.addSub g2 true be a b)
+        else if op = 2 then
+          groupOpCase (blsMulCost g2) blsScalarSize n l r res
+            fun a b => pure (Bls12381.mul g2 be a b)
         else sysFail
       | none => sysFail
   writes s :=
@@ -268,8 +248,8 @@ def curveMultiscalarMul : SyscallImpl where
 /-! ## `sol_curve_decompress` -/
 
 /-- `sol_curve_decompress(curve, point, result)` (sys/lib.rs:1117-1214): BLS12-381 G1 /
-G2 only: charge 2 100 / 3 050, translate the 48 / 96-byte compressed point, ask the
-oracle; any other curve fails before charging. -/
+G2 only: charge 2 100 / 3 050, translate the 48 / 96-byte compressed point, decompress
+it (`Bls12381.decompress`); any other curve fails before charging. -/
 def curveDecompress : SyscallImpl where
   exec := do
     let curve := (← arg 1).toNat
@@ -279,7 +259,7 @@ def curveDecompress : SyscallImpl where
     | some (g2, be) =>
       consume (blsDecompressCost g2)
       let a ← load pt (blsCompressedSize g2)
-      finish false res (← oracle (blsName g2 "decompress" be) a)
+      finish false res (Bls12381.decompress g2 be a)
     | none => sysFail
   writes s :=
     [((s.reg 3).toNat, match blsGroup (s.reg 1).toNat with | some (g2, _) => blsPointSize g2 | none => 0)]
@@ -288,8 +268,9 @@ def curveDecompress : SyscallImpl where
 
 /-- `sol_curve_pairing_map(curve, n, g1s, g2s, result)` (sys/lib.rs:1828-1910): BLS12-381
 (4, `| 0x80` big-endian) only: charge `25 445 + 13 023 (n - 1)` (saturating), translate
-the `n` G1 points (96 bytes each) and the `n` G2 points (192), ask the oracle, write the
-576-byte Gt element; any other curve fails before charging. -/
+the `n` G1 points (96 bytes each) and the `n` G2 points (192), compute the pairing
+(`Bls12381.pairingMap`: `n > 8` or an invalid point returns 1), write the 576-byte Gt
+element; any other curve fails before charging. -/
 def curvePairingMap : SyscallImpl where
   exec := do
     let curve := (← arg 1).toNat
@@ -304,7 +285,7 @@ def curvePairingMap : SyscallImpl where
       let _ ← translateSlice false g2A n 192 1
       let g1s ← readMem g1A (96 * n)
       let g2s ← readMem g2A (192 * n)
-      finish false res (← oracle s!"bls12_381_pairing_{endianTag be}" (g1s ++ g2s))
+      finish false res (Bls12381.pairingMap be (chunks 96 n g1s) (chunks 192 n g2s))
     else sysFail
   writes s := [((s.reg 5).toNat, gtSize)]
 
@@ -315,13 +296,6 @@ def bn254PairingCost (size : Nat) : Nat :=
   satAdd (satAdd (satAdd (satAdd bn254PairingFirstCost
     (satMul bn254PairingOtherCost (size / 192 - 1))) sha256BaseCost) size) 32
 
-/-- The pairing (`alt_bn128_versioned_pairing(V1)`): the input checks are concrete
-(`Bn254.pairingValid`); with no pairs the product is 1; otherwise the oracle. -/
-def bn254Pairing (be : Bool) (input : Bytes) : SysM (Option Bytes) :=
-  if !Bn254.pairingValid be input then pure none
-  else if input.isEmpty then pure (some (if be then Crypto.beBytes 32 1 else leBytes 32 1))
-  else oracle s!"bn254_pairing_{endianTag be}" input
-
 /-- The operations of `sol_alt_bn128_group_op`: `(cost, output size, computation)`. -/
 def bn254Op (op size : Nat) : Option (Nat × Nat × (Bytes → SysM (Option Bytes))) :=
   let be := op < endianBit
@@ -331,14 +305,14 @@ def bn254Op (op size : Nat) : Option (Nat × Nat × (Bytes → SysM (Option Byte
   else if o = 4 then some (bn254G2AddCost, 128, fun i => pure (Bn254.g2Add be i))
   else if o = 2 then some (bn254G1MulCost, 64, fun i => pure (Bn254.g1Mul be i))
   else if o = 6 then some (bn254G2MulCost, 128, fun i => pure (Bn254.g2Mul be i))
-  else if o = 3 then some (bn254PairingCost size, 32, bn254Pairing be)
+  else if o = 3 then some (bn254PairingCost size, 32, fun i => pure (Bn254.pairing be i))
   else none
 
 /-- `sol_alt_bn128_group_op(op, input, input_size, result)` (sys/lib.rs:2126-2268): G1
 add (0), G2 add (4), G1 mul (2), G2 mul (6), pairing (3), `| 0x80` little-endian; any
 other op (incl. the subtractions 1, 5) fails before charging. Charge; `translate_mut!`
-the result (a mapping check only); translate the input; compute (`Crypto.Bn254`, the
-pairing product from the oracle); an error returns 1, else `translate_mut!` the result
+the result (a mapping check only); translate the input; compute (`Crypto.Bn254`); an
+error returns 1, else `translate_mut!` the result
 again, write it, return 0. -/
 def altBn128GroupOp : SyscallImpl where
   exec := do
@@ -434,16 +408,13 @@ def readVmSlices (addr : BitVec 64) (n : Nat) : SysM (List (BitVec 64 × Nat)) :
     let l ← readU64 (addr + BitVec.ofNat 64 (16 * i + 8))
     pure (p, l.toNat)
 
-/-- The oracle input of `poseidon_*`: each input as its 8-byte LE length and bytes. -/
-def poseidonInput (vals : List Bytes) : Bytes :=
-  vals.foldr (fun v acc => leBytes 8 v.length ++ v ++ acc) []
-
 /-- `sol_poseidon(parameters, endianness, vals, n, result)` (sys/lib.rs:2449-2510):
 `parameters ≠ 0` or `endianness ∉ {0 (BE), 1 (LE)}` fails before charging; `n > 12`
 logs `Poseidon hashing n sequences is not supported` and fails (`InvalidLength`);
 charge `61 n² + 542`; `translate_mut!` the 32-byte result (a mapping check only);
-translate the `n` `VmSlice<u8>`s (16 bytes, alignment 8), then each input; the hash is
-the oracle's (`None`: return 1); write it through `translate_mut!`, return 0. -/
+translate the `n` `VmSlice<u8>`s (16 bytes, alignment 8), then each input; hash
+(`Crypto.Poseidon.hashv`; an error returns 1); write it through `translate_mut!`,
+return 0. -/
 def poseidon : SyscallImpl where
   exec := do
     let params := (← arg 1).toNat
@@ -461,7 +432,7 @@ def poseidon : SyscallImpl where
     let _ ← translateSlice false valsA n 16 8
     let slices ← readVmSlices valsA n
     let vals ← slices.mapM fun (p, l) => loadSlice p l
-    finish true res (← oracle s!"poseidon_{endianTag (endian == 0)}" (poseidonInput vals))
+    finish true res (Poseidon.hashv (endian == 0) vals)
   writes s := [((s.reg 5).toNat, 32)]
 
 end Curve

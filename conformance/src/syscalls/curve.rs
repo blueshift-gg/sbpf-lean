@@ -4,14 +4,11 @@
 //! `sol_curve_pairing_map`, `sol_alt_bn128_group_op`,
 //! `sol_alt_bn128_compression`, `sol_big_mod_exp`, `sol_poseidon`.
 //!
-//! The model computes big-integer exponentiation, Curve25519, secp256k1 and
-//! bn254 G1/G2 itself; the bn254 pairing product, every BLS12-381 operation
-//! and Poseidon are an oracle (`Sbpf.CurveEnv.oracle`). The model reports
-//! the queries it had no answer for (`curve_misses`); `answer_misses`
-//! answers them with the crates the syscalls run (`solana-bn254`,
-//! `solana-bls12-381-syscall`, `solana-poseidon`) and `difftest::Model::run`
-//! runs the case again with the answers. A case's environment therefore
-//! needs nothing of its own (`CurveEnv` is empty).
+//! The model computes everything itself: big-integer exponentiation,
+//! Curve25519, secp256k1, bn254 (incl. the pairing), BLS12-381 and Poseidon
+//! (`Sbpf/Syscalls/Curve/*.lean`). A case's environment therefore needs
+//! nothing of its own (`CurveEnv` is empty); the crates the syscalls run are
+//! used here only to build valid inputs.
 //!
 //! The classes name, per syscall, each curve / operation / byte order with
 //! its result (`-ok`: `r0 = 0`, `-invalid`: `r0 = 1`), the unknown ids, each
@@ -24,6 +21,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use solana_bls12_381_syscall as bls;
@@ -41,8 +39,8 @@ use crate::{
     vm::Ctx2,
 };
 
-/// The group's part of a case's environment (`Sbpf.CurveEnv`): nothing; the
-/// oracle's answers are computed per run (see the module doc).
+/// The group's part of a case's environment (`Sbpf.CurveEnv`): nothing (see
+/// the module doc).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CurveEnv {}
 
@@ -57,127 +55,13 @@ pub fn configure(_ic: &mut Ctx2, _env: &CurveEnv) -> Result<(), String> {
     Ok(())
 }
 
-/// The model's `env.curve` object (the oracle starts empty).
+/// The model's `env.curve` object (empty).
 pub fn model_env(_env: &CurveEnv) -> Value {
     json!({})
 }
 
-/* ------------------------------------------------------------------------ */
-/* The oracle.                                                              */
-/* ------------------------------------------------------------------------ */
-
-/// The answers to the model's unanswered oracle queries (`curve_misses` of
-/// its outcome), as `[name, input, output | null]` entries.
-pub fn answer_misses(outcome: &Value) -> Vec<Value> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for m in outcome["curve_misses"].as_array().into_iter().flatten() {
-        let (Some(name), Some(input)) = (m[0].as_str(), m[1].as_str()) else {
-            continue;
-        };
-        if !seen.insert((name.to_string(), input.to_string())) {
-            continue;
-        }
-        let bytes = hexser::decode(input).unwrap_or_default();
-        let ans = answer(name, &bytes).map(|b| hexser::encode(&b));
-        out.push(json!([name, input, ans]));
-    }
-    out
-}
-
-/// Append answers to the model's `env.curve`.
-pub fn add_answers(curve: &mut Value, answers: Vec<Value>) {
-    if !curve.is_object() {
-        *curve = json!({});
-    }
-    let o = curve.as_object_mut().unwrap();
-    let list = o.entry("oracle").or_insert_with(|| json!([]));
-    list.as_array_mut().unwrap().extend(answers);
-}
-
 fn arr<const N: usize>(b: &[u8]) -> Option<[u8; N]> {
     b.try_into().ok()
-}
-
-/// The oracle primitive `name` on `input` (`Sbpf/Syscalls/Curve.lean` lists
-/// the names and the input layouts), with the crates the syscalls run.
-pub fn answer(name: &str, input: &[u8]) -> Option<Vec<u8>> {
-    let (base, e) = name.rsplit_once('_')?;
-    let be = e == "be";
-    if base == "bn254_pairing" {
-        let en = if be {
-            BnEndianness::BE
-        } else {
-            BnEndianness::LE
-        };
-        return bnv::alt_bn128_versioned_pairing(bnv::VersionedPairing::V1, input, en).ok();
-    }
-    if base == "poseidon" {
-        let mut vals = Vec::new();
-        let mut rest = input;
-        while rest.len() >= 8 {
-            let n = u64::from_le_bytes(rest[..8].try_into().unwrap()) as usize;
-            vals.push(&rest[8..8 + n]);
-            rest = &rest[8 + n..];
-        }
-        let en = if be {
-            solana_poseidon::Endianness::BigEndian
-        } else {
-            solana_poseidon::Endianness::LittleEndian
-        };
-        return solana_poseidon::hashv(solana_poseidon::Parameters::Bn254X5, en, &vals)
-            .ok()
-            .map(|h| h.to_bytes().to_vec());
-    }
-    let op = base.strip_prefix("bls12_381_")?;
-    let en = if be {
-        bls::Endianness::BE
-    } else {
-        bls::Endianness::LE
-    };
-    let v = bls::Version::V0;
-    let g1 = |b: &[u8]| arr::<96>(b).map(bls::PodG1Point);
-    let g2 = |b: &[u8]| arr::<192>(b).map(bls::PodG2Point);
-    let sc = |b: &[u8]| arr::<32>(b).map(bls::PodScalar);
-    match op {
-        "g1_validate" => bls::bls12_381_g1_point_validation(v, &g1(input)?, en).then(Vec::new),
-        "g2_validate" => bls::bls12_381_g2_point_validation(v, &g2(input)?, en).then(Vec::new),
-        "g1_add" => {
-            bls::bls12_381_g1_addition_unchecked(v, &g1(&input[..96])?, &g1(&input[96..])?, en)
-                .map(|p| p.0.to_vec())
-        }
-        "g1_sub" => {
-            bls::bls12_381_g1_subtraction_unchecked(v, &g1(&input[..96])?, &g1(&input[96..])?, en)
-                .map(|p| p.0.to_vec())
-        }
-        "g1_mul" => bls::bls12_381_g1_multiplication(v, &g1(&input[32..])?, &sc(&input[..32])?, en)
-            .map(|p| p.0.to_vec()),
-        "g2_add" => {
-            bls::bls12_381_g2_addition_unchecked(v, &g2(&input[..192])?, &g2(&input[192..])?, en)
-                .map(|p| p.0.to_vec())
-        }
-        "g2_sub" => {
-            bls::bls12_381_g2_subtraction_unchecked(v, &g2(&input[..192])?, &g2(&input[192..])?, en)
-                .map(|p| p.0.to_vec())
-        }
-        "g2_mul" => bls::bls12_381_g2_multiplication(v, &g2(&input[32..])?, &sc(&input[..32])?, en)
-            .map(|p| p.0.to_vec()),
-        "g1_decompress" => bls::bls12_381_g1_decompress(v, &bls::PodG1Compressed(arr(input)?), en)
-            .map(|p| p.0.to_vec()),
-        "g2_decompress" => bls::bls12_381_g2_decompress(v, &bls::PodG2Compressed(arr(input)?), en)
-            .map(|p| p.0.to_vec()),
-        "pairing" => {
-            let n = input.len() / 288;
-            let g1s: Vec<_> = (0..n)
-                .map(|i| g1(&input[96 * i..96 * i + 96]))
-                .collect::<Option<_>>()?;
-            let g2s: Vec<_> = (0..n)
-                .map(|i| g2(&input[96 * n + 192 * i..96 * n + 192 * i + 192]))
-                .collect::<Option<_>>()?;
-            bls::bls12_381_pairing_map(v, &g1s, &g2s, en).map(|p| p.0.to_vec())
-        }
-        _ => None,
-    }
 }
 
 /* ------------------------------------------------------------------------ */
@@ -315,6 +199,7 @@ fn classes(h: u32) -> Vec<&'static str> {
                 c.extend([cls(format!("{l}-ok")), cls(format!("{l}-invalid"))]);
             }
             c.extend(["unknown-curve", "point-oob"]);
+            c.extend(BLS_POINT_KINDS.iter().map(|k| cls(format!("bls-{k}"))));
         }
         GROUP_OP => {
             for id in CURVES {
@@ -334,6 +219,14 @@ fn classes(h: u32) -> Vec<&'static str> {
                 "right-oob",
                 "result-oob",
                 "result-read-only",
+                "bls-identity",
+                "bls-torsion-add",
+                "bls-x-zero-add",
+                "bls-torsion-mul",
+                "bls-scalar-noncanonical",
+                "bls-sub-identity-left",
+                "bls-double",
+                "bls-inverse",
             ]);
         }
         MSM => c.extend([
@@ -353,6 +246,7 @@ fn classes(h: u32) -> Vec<&'static str> {
                 c.extend([cls(format!("{l}-ok")), cls(format!("{l}-invalid"))]);
             }
             c.extend(["unknown-curve", "point-oob", "result-oob"]);
+            c.extend(BLS_COMP_KINDS.iter().map(|k| cls(format!("bls-{k}"))));
         }
         PAIRING_MAP => c.extend([
             "le-ok",
@@ -364,6 +258,9 @@ fn classes(h: u32) -> Vec<&'static str> {
             "g1-oob",
             "g2-oob",
             "result-oob",
+            "max",
+            "identity",
+            "torsion",
         ]),
         BN_GROUP => {
             for op in BN_OPS {
@@ -375,6 +272,8 @@ fn classes(h: u32) -> Vec<&'static str> {
                 "g1-mul-be-short",
                 "pairing-empty",
                 "pairing-one",
+                "pairing-identity",
+                "pairing-many",
                 "unknown-op",
                 "result-oob",
                 "input-oob",
@@ -421,7 +320,13 @@ fn classes(h: u32) -> Vec<&'static str> {
             "vals-oob",
             "vals-misaligned",
             "val-oob",
+            "bad-length",
+            "too-large",
+            "max-value",
         ]),
+    }
+    if h == POSEIDON {
+        c.extend((1..=12).map(|n| cls(format!("n{n}-ok"))));
     }
     c.extend(["exact-budget", "over-budget"]);
     c
@@ -859,7 +764,337 @@ fn classify(c: &Call, _: &mut RunState) -> Vec<&'static str> {
             }
         }
     }
+    out.extend(edge_classes(c));
     out
+}
+
+/* ------------------------------------------------------------------------ */
+/* Edge classes of BLS12-381, the bn254 pairing and Poseidon, judged on the */
+/* inputs (field arithmetic with `num-bigint`).                             */
+/* ------------------------------------------------------------------------ */
+
+const BLS_P: &str = "1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab";
+const BLS_R: &str = "73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001";
+/// The bn254 group order (Poseidon's field).
+const BN_R: &str = "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001";
+
+/// The kinds of an uncompressed BLS12-381 input (`bls_kind`) that
+/// `sol_curve_validate_point` classes name (`bls-<kind>`).
+const BLS_POINT_KINDS: [&str; 7] = [
+    "identity",
+    "zero",
+    "flags",
+    "noncanonical",
+    "x-zero",
+    "off-curve",
+    "torsion",
+];
+
+/// The kinds of a compressed BLS12-381 input (`bls_comp_kind`) that
+/// `sol_curve_decompress` classes name (`bls-<kind>`).
+const BLS_COMP_KINDS: [&str; 7] = [
+    "identity",
+    "no-flag",
+    "bad-infinity",
+    "noncanonical",
+    "x-zero",
+    "off-curve",
+    "torsion",
+];
+
+fn big(b: &[u8]) -> BigUint {
+    BigUint::from_bytes_be(b)
+}
+
+fn big_hex(h: &str) -> BigUint {
+    big(&unhex(h))
+}
+
+/// Is `a` a square mod the BLS12-381 `p` (0 included)?
+fn fp_square(a: &BigUint) -> bool {
+    let p = big_hex(BLS_P);
+    let a = a % &p;
+    a == BigUint::ZERO || a.modpow(&((&p - 1u32) >> 1), &p) == BigUint::from(1u32)
+}
+
+/// `x³ + b` on G1 (`b = 4`) or G2 (`b = 4 + 4u`; `x = (c0, c1)`) is a square.
+fn rhs_square(x0: &BigUint, x1: &BigUint, g2: bool) -> bool {
+    let p = big_hex(BLS_P);
+    if !g2 {
+        return fp_square(&((x0 * x0 % &p * x0 + 4u32) % &p));
+    }
+    // (x0 + x1 u)² = (x0² - x1²) + 2 x0 x1 u; times x again; plus 4 + 4u
+    let s0 = (x0 * x0 + &p * &p - x1 * x1) % &p;
+    let s1 = (x0 * x1 * 2u32) % &p;
+    let c0 = (&s0 * x0 + &p * &p - &s1 * x1 + 4u32) % &p;
+    let c1 = (&s0 * x1 + &s1 * x0 + 4u32) % &p;
+    // a square in F_p² iff its norm is a square in F_p
+    fp_square(&((&c0 * &c0 + &c1 * &c1) % &p))
+}
+
+/// The big-endian (Zcash) form of BLS12-381 bytes in byte order `be`.
+fn bls_be(b: &[u8], g2: bool, be: bool) -> Vec<u8> {
+    if be {
+        b.to_vec()
+    } else {
+        bls_le(b, g2)
+    }
+}
+
+/// The kind of an uncompressed BLS12-381 point (big-endian bytes).
+fn bls_kind(b: &[u8], g2: bool) -> &'static str {
+    let p = big_hex(BLS_P);
+    if b.iter().all(|x| *x == 0) {
+        return "zero";
+    }
+    if b[0] & 0xe0 != 0 {
+        let inf = b[0] == 0x40 && b[1..].iter().all(|x| *x == 0);
+        return if inf { "identity" } else { "flags" };
+    }
+    if b.chunks(48).any(|c| big(c) >= p) {
+        return "noncanonical";
+    }
+    if !g2 && b[..48].iter().all(|x| *x == 0) {
+        return "x-zero";
+    }
+    let v = bls::Version::V0;
+    let en = bls::Endianness::BE;
+    let (on, valid) = if g2 {
+        let q = bls::PodG2Point(arr(b).unwrap());
+        let mut id = [0u8; 192];
+        id[0] = 0x40;
+        (
+            bls::bls12_381_g2_addition_unchecked(v, &q, &bls::PodG2Point(id), en).is_some(),
+            bls::bls12_381_g2_point_validation(bls::Version::V0, &q, en),
+        )
+    } else {
+        let q = bls::PodG1Point(arr(b).unwrap());
+        let mut id = [0u8; 96];
+        id[0] = 0x40;
+        (
+            bls::bls12_381_g1_addition_unchecked(v, &q, &bls::PodG1Point(id), en).is_some(),
+            bls::bls12_381_g1_point_validation(bls::Version::V0, &q, en),
+        )
+    };
+    match (on, valid) {
+        (false, _) => "off-curve",
+        (true, false) => "torsion",
+        _ => "valid",
+    }
+}
+
+/// The kind of a compressed BLS12-381 point (big-endian bytes).
+fn bls_comp_kind(b: &[u8], g2: bool) -> &'static str {
+    let p = big_hex(BLS_P);
+    if b[0] & 0x80 == 0 {
+        return "no-flag";
+    }
+    if b[0] & 0x40 != 0 {
+        let inf = b[0] & 0x3f == 0 && b[1..].iter().all(|x| *x == 0);
+        return if inf { "identity" } else { "bad-infinity" };
+    }
+    let mut hi = b[..48].to_vec();
+    hi[0] &= 0x1f;
+    let (x0, x1) = if g2 {
+        (big(&b[48..96]), big(&hi))
+    } else {
+        (big(&hi), BigUint::ZERO)
+    };
+    if x0 >= p || x1 >= p {
+        return "noncanonical";
+    }
+    if !g2 && x0 == BigUint::ZERO {
+        return "x-zero";
+    }
+    if rhs_square(&x0, &x1, g2) {
+        "on-curve"
+    } else {
+        "off-curve"
+    }
+}
+
+/// The input-dependent classes of BLS12-381, the bn254 pairing and Poseidon.
+fn edge_classes(c: &Call) -> Vec<&'static str> {
+    let [a1, a2, a3, a4, _] = c.args;
+    let mut out = Vec::new();
+    let (Some(m), Some(r0)) = (c.mem, c.r0()) else {
+        return out;
+    };
+    let bls = |id: u64| blsg(id);
+    match c.h {
+        VALIDATE => {
+            if let Some((g2, be)) = bls(a1) {
+                let n = if g2 { 192 } else { 96 };
+                if let Some(b) = m.bytes(a2, n) {
+                    let k = bls_kind(&bls_be(&b, g2, be), g2);
+                    let ok = k == "identity";
+                    if k != "valid" && (r0 == 0) == ok {
+                        out.push(cls(format!("bls-{k}")));
+                    }
+                }
+            }
+        }
+        GROUP_OP => {
+            let Some((g2, be)) = bls(a1) else {
+                return out;
+            };
+            let n = if g2 { 192 } else { 96 };
+            let right = m.bytes(a4, n).map(|b| bls_be(&b, g2, be));
+            let Some(right) = right else {
+                return out;
+            };
+            let rk = bls_kind(&right, g2);
+            if a2 == 2 {
+                let Some(k) = m.bytes(a3, 32) else {
+                    return out;
+                };
+                let kv = if be {
+                    big(&k)
+                } else {
+                    big(&k.iter().rev().copied().collect::<Vec<_>>())
+                };
+                if rk == "torsion" && r0 == 1 {
+                    out.push("bls-torsion-mul");
+                }
+                if rk == "valid" && kv >= big_hex(BLS_R) && r0 == 1 {
+                    out.push("bls-scalar-noncanonical");
+                }
+            } else if a2 < 2 && r0 == 1 && !g2 {
+                // (0, ±2) is on G1's curve; add and sub still reject it
+                let left = m.bytes(a3, n).map(|b| bls_be(&b, g2, be));
+                if left.is_some_and(|l| bls_kind(&l, g2) == "x-zero") || rk == "x-zero" {
+                    out.push("bls-x-zero-add");
+                }
+            } else if a2 < 2 && r0 == 0 {
+                let Some(left) = m.bytes(a3, n).map(|b| bls_be(&b, g2, be)) else {
+                    return out;
+                };
+                let lk = bls_kind(&left, g2);
+                if lk == "torsion" || rk == "torsion" {
+                    out.push("bls-torsion-add");
+                }
+                if lk == "identity" || rk == "identity" {
+                    out.push("bls-identity");
+                }
+                if a2 == 1 && lk == "identity" {
+                    out.push("bls-sub-identity-left");
+                }
+                if a2 == 0 && left == right && lk == "valid" {
+                    out.push("bls-double");
+                }
+                let res = c.after.and_then(|f| f.bytes(c.args[4], n));
+                let res_id = res.is_some_and(|b| bls_kind(&bls_be(&b, g2, be), g2) == "identity");
+                if res_id && lk != "identity" && rk != "identity" {
+                    out.push("bls-inverse");
+                }
+            }
+        }
+        DECOMPRESS => {
+            if let Some((g2, be)) = bls(a1) {
+                let n = if g2 { 96 } else { 48 };
+                if let Some(b) = m.bytes(a2, n) {
+                    let k = bls_comp_kind(&bls_be(&b, g2, be), g2);
+                    match (k, r0) {
+                        ("identity", 0) => out.push("bls-identity"),
+                        ("on-curve", 1) => out.push("bls-torsion"),
+                        ("on-curve" | "identity", _) => {}
+                        (k, 1) => out.push(cls(format!("bls-{k}"))),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        PAIRING_MAP => {
+            if (a1 == 4 || a1 == 0x84) && a2 <= 8 {
+                let be = a1 == 0x84;
+                let (Some(g1s), Some(g2s)) = (m.bytes(a3, 96 * a2), m.bytes(a4, 192 * a2)) else {
+                    return out;
+                };
+                let kinds: Vec<&str> = g1s
+                    .chunks(96)
+                    .map(|b| bls_kind(&bls_be(b, false, be), false))
+                    .chain(
+                        g2s.chunks(192)
+                            .map(|b| bls_kind(&bls_be(b, true, be), true)),
+                    )
+                    .collect();
+                if r0 == 0 && a2 == 8 {
+                    out.push("max");
+                }
+                if r0 == 0 && kinds.contains(&"identity") {
+                    out.push("identity");
+                }
+                if r0 == 1 && kinds.contains(&"torsion") {
+                    out.push("torsion");
+                }
+            }
+        }
+        BN_GROUP => {
+            if a1 & 0x7f == 3 && a1 < 0x100 && r0 == 0 && a3 > 0 {
+                let Some(input) = m.bytes(a2, a3) else {
+                    return out;
+                };
+                if a3 >= 4 * 192 {
+                    out.push("pairing-many");
+                }
+                let zero = |b: &[u8]| b.iter().all(|x| *x == 0);
+                if input
+                    .chunks(192)
+                    .any(|ch| zero(&ch[..64]) || zero(&ch[64..]))
+                {
+                    out.push("pairing-identity");
+                }
+            }
+        }
+        POSEIDON => {
+            if a1 != 0 || a2 > 1 || a4 > 12 {
+                return out;
+            }
+            if r0 == 0 && a4 > 0 {
+                out.push(cls(format!("n{a4}-ok")));
+            }
+            let vals: Option<Vec<Vec<u8>>> = (0..a4)
+                .map(|i| {
+                    let p = m.u64(a3 + 16 * i)?;
+                    let l = m.u64(a3 + 16 * i + 8)?;
+                    m.bytes(p, l)
+                })
+                .collect();
+            let Some(vals) = vals else {
+                return out;
+            };
+            let value = |v: &Vec<u8>| {
+                if a2 == 0 {
+                    big(v)
+                } else {
+                    big(&v.iter().rev().copied().collect::<Vec<_>>())
+                }
+            };
+            let q = big_hex(BN_R);
+            if r0 == 1 && vals.iter().any(|v| v.len() != 32) {
+                out.push("bad-length");
+            }
+            if r0 == 1 && vals.iter().all(|v| v.len() == 32) && vals.iter().any(|v| value(v) >= q) {
+                out.push("too-large");
+            }
+            if r0 == 0 && vals.iter().any(|v| value(v) == &q - 1u32) {
+                out.push("max-value");
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// A BLS12-381 G1 / G2 curve id: `(g2, be)`.
+fn blsg(id: u64) -> Option<(bool, bool)> {
+    match id {
+        5 => Some((false, false)),
+        0x85 => Some((false, true)),
+        6 => Some((true, false)),
+        0x86 => Some((true, true)),
+        _ => None,
+    }
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1022,6 +1257,144 @@ fn bls_point(rng: &mut Rng, g2: bool, be: bool) -> (Vec<u8>, Vec<u8>) {
 fn bls_bad(rng: &mut Rng, n: usize) -> Vec<u8> {
     let mut b = rng.bytes(n);
     b[0] &= 0x1f;
+    b
+}
+
+/// Points on the BLS12-381 curves outside the prime-order subgroups
+/// (uncompressed, big-endian; found with `x = 5`, resp. `x = 1 + u`, the
+/// first `x` whose `x³ + b` is a square and whose point `r·P ≠ O`).
+const BLS_G1_TORSION: &str = "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000050d3c6da1211ebe797bc0790f1e6e7d669b180a8e59196825506d2bb2185f53715df092c8a7ceb64843ea7df67dbad60d";
+const BLS_G2_TORSION: &str = "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000011934ffa59d993a4bcbe529440126a8af9f7bff4bc127e15ab9f75688bf07e7157d06cb8933608b225495cba14be0d33d02066bca274eb64b2410222895b74acec54cf001baf6c7aeeff616820743dce87eddb1700e7a2d717dc4cea5582195e1";
+
+/// The identity, uncompressed, big-endian.
+fn bls_identity(g2: bool) -> Vec<u8> {
+    let mut b = vec![0u8; if g2 { 192 } else { 96 }];
+    b[0] = 0x40;
+    b
+}
+
+/// An uncompressed BLS12-381 point of `kind` (`bls_kind`, or "valid") in
+/// byte order `be`.
+fn bls_input(rng: &mut Rng, g2: bool, be: bool, kind: &str) -> Vec<u8> {
+    let n = if g2 { 192 } else { 96 };
+    let valid = bls_point(rng, g2, true).0;
+    let b = match kind {
+        "identity" => bls_identity(g2),
+        "zero" => vec![0; n],
+        "flags" => {
+            let mut b = valid;
+            b[0] |= rng.pick(&[0x80, 0x20, 0x40, 0xa0]);
+            b
+        }
+        "noncanonical" => {
+            let mut b = valid;
+            let k = rng.below(n as u64 / 48) as usize;
+            b[48 * k..48 * k + 48].copy_from_slice(&unhex(BLS_P));
+            b
+        }
+        "x-zero" => {
+            let mut b = vec![0u8; 96];
+            b[95] = 2;
+            b
+        }
+        "off-curve" => {
+            let mut b = valid;
+            b[n - 1] ^= 1 + rng.below(255) as u8;
+            b
+        }
+        "torsion" => {
+            let t = unhex(if g2 { BLS_G2_TORSION } else { BLS_G1_TORSION });
+            let v = bls::Version::V0;
+            let en = bls::Endianness::BE;
+            if g2 {
+                bls::bls12_381_g2_addition_unchecked(
+                    v,
+                    &bls::PodG2Point(arr(&t).unwrap()),
+                    &bls::PodG2Point(arr(&valid).unwrap()),
+                    en,
+                )
+                .unwrap()
+                .0
+                .to_vec()
+            } else {
+                bls::bls12_381_g1_addition_unchecked(
+                    v,
+                    &bls::PodG1Point(arr(&t).unwrap()),
+                    &bls::PodG1Point(arr(&valid).unwrap()),
+                    en,
+                )
+                .unwrap()
+                .0
+                .to_vec()
+            }
+        }
+        _ => valid,
+    };
+    bls_be(&b, g2, be)
+}
+
+/// A compressed BLS12-381 point of `kind` (`bls_comp_kind`, or "valid") in
+/// byte order `be`.
+fn bls_comp_input(rng: &mut Rng, g2: bool, be: bool, kind: &str) -> Vec<u8> {
+    let n = if g2 { 96 } else { 48 };
+    let mut b = match kind {
+        "identity" => {
+            let mut b = vec![0u8; n];
+            b[0] = 0xc0;
+            b
+        }
+        "no-flag" => {
+            let mut b = bls_point(rng, g2, true).1;
+            b[0] &= 0x7f;
+            b
+        }
+        "bad-infinity" => {
+            let mut b = vec![0u8; n];
+            b[0] = 0xc0;
+            if rng.chance(1, 2) {
+                b[0] |= 0x20;
+            } else {
+                let k = 1 + rng.below(n as u64 - 1) as usize;
+                b[k] = 1;
+            }
+            b
+        }
+        "noncanonical" => {
+            let mut b = bls_point(rng, g2, true).1;
+            let k = rng.below(n as u64 / 48) as usize;
+            let flags = b[0] & 0xe0;
+            b[48 * k..48 * k + 48].copy_from_slice(&unhex(BLS_P));
+            b[0] |= flags;
+            b
+        }
+        "x-zero" => {
+            let mut b = vec![0u8; 48];
+            b[0] = 0x80 | rng.pick(&[0, 0x20]);
+            b
+        }
+        "off-curve" => loop {
+            let mut b = rng.bytes(n);
+            for k in 0..n / 48 {
+                b[48 * k] &= 0x0f;
+            }
+            let x0 = big(&b[n - 48..]);
+            let x1 = if g2 { big(&b[..48]) } else { BigUint::ZERO };
+            if !rhs_square(&x0, &x1, g2) {
+                b[0] |= 0x80;
+                break b;
+            }
+        },
+        "torsion" => {
+            let p = bls_input(rng, g2, true, "torsion");
+            let mut b = p[..n].to_vec();
+            b[0] |= 0x80 | rng.pick(&[0, 0x20]);
+            b
+        }
+        _ => bls_point(rng, g2, true).1,
+    };
+    if !be {
+        b = bls_le(&b, g2);
+    }
     b
 }
 
@@ -1255,6 +1628,17 @@ fn sweep_validate(s: &mut SweepCtx, c: &str) -> Option<[u64; 5]> {
         ]),
         "point-oob" => Some([s.rng.pick(&CURVES), OOB, 0, 0, 0]),
         _ => {
+            if let Some(k) = c.strip_prefix("bls-") {
+                let id = if k == "x-zero" {
+                    s.rng.pick(&[5, 0x85])
+                } else {
+                    s.rng.pick(&[5, 0x85, 6, 0x86])
+                };
+                let (g2, be) = blsg(id)?;
+                let p = bls_input(s.rng, g2, be, k);
+                s.put(A, &p);
+                return Some([id, A, 0, 0, 0]);
+            }
             let (l, r) = split_class(c, &labels())?;
             let id = curve_of(l);
             let p = point(s.rng, id, r == "ok");
@@ -1296,6 +1680,56 @@ fn sweep_group(s: &mut SweepCtx, c: &str) -> Option<[u64; 5]> {
         "result-read-only" => {
             res = ro(s, 32);
             (1, 2, true)
+        }
+        _ if c.starts_with("bls-") => {
+            let id = s.rng.pick(&[5, 0x85, 6, 0x86]);
+            let (g2, be) = blsg(id)?;
+            let pt = |s: &mut SweepCtx, k: &str| bls_input(s.rng, g2, be, k);
+            let side = s.rng.chance(1, 2);
+            let (op, left, right) = match c {
+                "bls-identity" => {
+                    let (x, y) = (pt(s, "identity"), pt(s, "valid"));
+                    let (x, y) = if side { (x, y) } else { (y, x) };
+                    (s.rng.below(2), x, y)
+                }
+                "bls-torsion-add" => {
+                    let (x, y) = (pt(s, "torsion"), pt(s, "valid"));
+                    let (x, y) = if side { (x, y) } else { (y, x) };
+                    (s.rng.below(2), x, y)
+                }
+                "bls-x-zero-add" => {
+                    let id = s.rng.pick(&[5, 0x85]);
+                    let be = id == 0x85;
+                    let (x, y) = (
+                        bls_input(s.rng, false, be, "x-zero"),
+                        bls_input(s.rng, false, be, "valid"),
+                    );
+                    let (x, y) = if side { (x, y) } else { (y, x) };
+                    s.put(A, &x);
+                    s.put(B, &y);
+                    return Some([id, s.rng.below(2), A, B, RES]);
+                }
+                "bls-torsion-mul" => (2, bls_scalar(s.rng), pt(s, "torsion")),
+                "bls-scalar-noncanonical" => {
+                    let mut r = unhex(BLS_R);
+                    if s.rng.chance(1, 2) {
+                        r = vec![0xff; 32];
+                    }
+                    if !be {
+                        r.reverse();
+                    }
+                    (2, r, pt(s, "valid"))
+                }
+                "bls-sub-identity-left" => (1, pt(s, "identity"), pt(s, "valid")),
+                "bls-double" | "bls-inverse" => {
+                    let p = pt(s, "valid");
+                    (if c == "bls-double" { 0 } else { 1 }, p.clone(), p)
+                }
+                _ => return None,
+            };
+            s.put(A, &left);
+            s.put(B, &right);
+            return Some([id, op, A, B, RES]);
         }
         _ => {
             let (lab, rest) = split_class(c, &labels())?;
@@ -1370,6 +1804,18 @@ fn sweep_decompress(s: &mut SweepCtx, c: &str) -> Option<[u64; 5]> {
             res = OOB;
             (s.rng.pick(&[5, 6, 0x85, 0x86]), true)
         }
+        _ if c.starts_with("bls-") => {
+            let k = &c[4..];
+            let id = if k == "x-zero" {
+                s.rng.pick(&[5, 0x85])
+            } else {
+                s.rng.pick(&[5, 0x85, 6, 0x86])
+            };
+            let (g2, be) = blsg(id)?;
+            let b = bls_comp_input(s.rng, g2, be, k);
+            s.put(A, &b);
+            return Some([id, A, RES, 0, 0]);
+        }
         _ => {
             let (l, r) = split_class(c, &["g1-le", "g1-be", "g2-le", "g2-be"])?;
             (curve_of(l), r == "ok")
@@ -1391,7 +1837,8 @@ fn sweep_pairing_map(s: &mut SweepCtx, c: &str) -> Option<[u64; 5]> {
     let mut n = 1 + s.rng.below(2);
     let (mut g1a, mut g2a, mut res) = (A, B, RES);
     match c {
-        "le-ok" | "be-ok" | "invalid" => {}
+        "le-ok" | "be-ok" | "invalid" | "identity" | "torsion" => {}
+        "max" => n = 8,
         "empty" => n = 0,
         "too-many" => n = 9,
         "unknown-curve" => return Some([s.rng.pick(&[0, 1, 5, 6, 0x85]), 1, A, B, RES]),
@@ -1406,12 +1853,21 @@ fn sweep_pairing_map(s: &mut SweepCtx, c: &str) -> Option<[u64; 5]> {
         g1s.extend(bls_point(s.rng, false, be).0);
         g2s.extend(bls_point(s.rng, true, be).0);
     }
-    if c == "invalid" {
+    if c == "invalid" || c == "identity" || c == "torsion" {
+        let kind = if c == "invalid" { None } else { Some(c) };
         let k = s.rng.below(n) as usize;
         if s.rng.chance(1, 2) {
-            g1s[96 * k..96 * k + 96].copy_from_slice(&bls_bad(s.rng, 96));
+            let p = match kind {
+                Some(kind) => bls_input(s.rng, false, be, kind),
+                None => bls_bad(s.rng, 96),
+            };
+            g1s[96 * k..96 * k + 96].copy_from_slice(&p);
         } else {
-            g2s[192 * k..192 * k + 192].copy_from_slice(&bls_bad(s.rng, 192));
+            let p = match kind {
+                Some(kind) => bls_input(s.rng, true, be, kind),
+                None => bls_bad(s.rng, 192),
+            };
+            g2s[192 * k..192 * k + 192].copy_from_slice(&p);
         }
     }
     s.put(A, &g1s);
@@ -1489,6 +1945,27 @@ fn sweep_bn_group(s: &mut SweepCtx, c: &str) -> Option<[u64; 5]> {
             (2, i[..80 + s.rng.below(16) as usize].to_vec())
         }
         "pairing-empty" => (s.rng.pick(&[3, 0x83]), Vec::new()),
+        "pairing-identity" | "pairing-many" => {
+            let n = if c == "pairing-many" {
+                4 + s.rng.below(3)
+            } else {
+                1 + s.rng.below(3)
+            };
+            let mut i: Vec<u8> = (0..n)
+                .flat_map(|_| [bn_g1(s.rng), bn_g2(s.rng)].concat())
+                .collect();
+            if c == "pairing-identity" {
+                let k = 192 * s.rng.below(n) as usize;
+                let (a, l) = if s.rng.chance(1, 2) {
+                    (0, 64)
+                } else {
+                    (64, 128)
+                };
+                i[k + a..k + a + l].iter_mut().for_each(|b| *b = 0);
+            }
+            let op = s.rng.pick(&[3, 0x83]);
+            (op, bn_to(op, &i))
+        }
         "pairing-one" => {
             let p = bn_g1(s.rng);
             let q = bn_g2(s.rng);
@@ -1704,7 +2181,32 @@ fn sweep_poseidon(s: &mut SweepCtx, c: &str) -> Option<[u64; 5]> {
         })
         .collect();
     let mut val_at: Vec<u64> = (0..12).map(|i| A + 64 * i).collect();
+    let q = unhex(BN_R);
+    let to = |v: &[u8], e: u64| {
+        let mut v = v.to_vec();
+        if e == 1 {
+            v.reverse();
+        }
+        v
+    };
     match c {
+        _ if c.starts_with('n') && c.ends_with("-ok") => {
+            n = c[1..c.len() - 3].parse().ok()?;
+        }
+        "bad-length" => {
+            let k = rng.below(n) as usize;
+            let l = rng.pick(&[0usize, 1, 31, 33, 64]);
+            vals[k] = rng.bytes(l);
+            if l > 0 {
+                vals[k][0] = 0;
+            }
+        }
+        "too-large" => vals[rng.below(n) as usize] = to(&q, endian),
+        "max-value" => {
+            let mut m = q.clone();
+            m[31] -= 1;
+            vals[rng.below(n) as usize] = to(&m, endian);
+        }
         "be-ok" => endian = 0,
         "le-ok" => endian = 1,
         "invalid" => vals[rng.below(n) as usize] = vec![0xff; 32],
@@ -1744,12 +2246,36 @@ fn emit_bytes(a: &mut Asm, addr: u64, bytes: &[u8]) {
     }
 }
 
-/// A random call of the group's cheaper syscalls (the generated cases run
-/// with 20 000 CUs): inputs stored in the entry frame, valid most of the
-/// time; pointers sometimes random.
+/// A random kind of BLS12-381 input of G1 / G2 (`g2`), mostly valid.
+fn bls_random_kind(rng: &mut Rng, comp: bool, g2: bool) -> &'static str {
+    if rng.chance(2, 3) {
+        return "valid";
+    }
+    let k = if comp {
+        rng.pick(&BLS_COMP_KINDS)
+    } else {
+        rng.pick(&BLS_POINT_KINDS)
+    };
+    // `x = 0` is a G1 case
+    if g2 && k == "x-zero" {
+        "valid"
+    } else {
+        k
+    }
+}
+
+/// A random call of the group's syscalls: inputs stored in the entry frame,
+/// valid most of the time; pointers sometimes random. The BLS12-381 and
+/// pairing calls use the lower part of the frame (`big`), for their larger
+/// inputs.
 fn random(rng: &mut Rng, a: &mut Asm, lay: &Layout) {
     let base = STACK_TOP_FRAME - 1024;
     let (inp, inp2, res) = (base, base + 256, base + 768);
+    let big = STACK_TOP_FRAME - 4096 + 64;
+    if rng.chance(1, 3) {
+        random_heavy(rng, a, lay, big);
+        return;
+    }
     let p = |rng: &mut Rng, good: u64, n: u64| {
         if rng.chance(7, 8) {
             good
@@ -1888,6 +2414,121 @@ fn random(rng: &mut Rng, a: &mut Asm, lay: &Layout) {
                     0,
                 ],
             )
+        }
+    };
+    for (k, v) in args.iter().enumerate() {
+        a.lddw(1 + k as u8, *v);
+    }
+    a.syscall(h);
+}
+
+/// A random BLS12-381 operation, pairing or wide Poseidon call, its inputs
+/// from `big` on (under 3 KiB).
+fn random_heavy(rng: &mut Rng, a: &mut Asm, lay: &Layout, big: u64) {
+    let (x, y, res) = (big, big + 800, big + 2000);
+    let p = |rng: &mut Rng, good: u64, n: u64| {
+        if rng.chance(9, 10) {
+            good
+        } else {
+            ptr(rng, lay, n)
+        }
+    };
+    let id = rng.pick(&[5, 0x85, 6, 0x86]);
+    let (g2, be) = blsg(id).unwrap();
+    let n = if g2 { 192 } else { 96 };
+    let (h, args) = match rng.below(6) {
+        0 => {
+            let k = bls_random_kind(rng, false, g2);
+            emit_bytes(a, x, &bls_input(rng, g2, be, k));
+            (VALIDATE, [id, p(rng, x, n), 0, 0, 0])
+        }
+        1 => {
+            let op = rng.below(3);
+            let l = if op == 2 {
+                if rng.chance(7, 8) {
+                    bls_scalar(rng)
+                } else {
+                    vec![0xff; 32]
+                }
+            } else {
+                let k = bls_random_kind(rng, false, g2);
+                bls_input(rng, g2, be, k)
+            };
+            let k = bls_random_kind(rng, false, g2);
+            emit_bytes(a, x, &l);
+            emit_bytes(a, y, &bls_input(rng, g2, be, k));
+            (
+                GROUP_OP,
+                [id, op, p(rng, x, n), p(rng, y, n), p(rng, res, n)],
+            )
+        }
+        2 => {
+            let k = bls_random_kind(rng, true, g2);
+            emit_bytes(a, x, &bls_comp_input(rng, g2, be, k));
+            (DECOMPRESS, [id, p(rng, x, n / 2), p(rng, res, n), 0, 0])
+        }
+        3 => {
+            let m = rng.below(3);
+            let be = rng.chance(1, 2);
+            let mut g1s = Vec::new();
+            let mut g2s = Vec::new();
+            for _ in 0..m {
+                let k = bls_random_kind(rng, false, false);
+                g1s.extend(bls_input(rng, false, be, k));
+                let k = bls_random_kind(rng, false, true);
+                g2s.extend(bls_input(rng, true, be, k));
+            }
+            emit_bytes(a, x, &g1s);
+            emit_bytes(a, y, &g2s);
+            let curve = if be { 0x84 } else { 4 };
+            (
+                PAIRING_MAP,
+                [
+                    curve,
+                    m,
+                    p(rng, x, 96 * m),
+                    p(rng, y, 192 * m),
+                    p(rng, res, 576),
+                ],
+            )
+        }
+        4 => {
+            let m = 1 + rng.below(3);
+            let mut i: Vec<u8> = (0..m)
+                .flat_map(|_| [bn_g1(rng), bn_g2(rng)].concat())
+                .collect();
+            if rng.chance(1, 3) {
+                // P, Q, -P, Q: the product is 1
+                let pt = bn_g1(rng);
+                let q = bn_g2(rng);
+                let neg = [pt[..32].to_vec(), bn_neg_y(&pt[32..])].concat();
+                i = [pt, q.clone(), neg, q].concat();
+            }
+            if rng.chance(1, 6) {
+                let k = rng.below(i.len() as u64) as usize;
+                i[k] ^= 1;
+            }
+            let op = rng.pick(&[3, 0x83]);
+            let i = bn_to(op, &i);
+            emit_bytes(a, x, &i);
+            let len = i.len() as u64;
+            (BN_GROUP, [op, p(rng, x, len), len, p(rng, res, 32), 0])
+        }
+        _ => {
+            let m = rng.below(13);
+            let mut desc = Vec::new();
+            for i in 0..m {
+                let k = if rng.chance(15, 16) { 32 } else { 33 };
+                let mut v = rng.bytes(k);
+                v[0] &= 0x1f;
+                v[k - 1] &= 0x1f;
+                emit_bytes(a, x + 40 * i, &v);
+                desc.extend((x + 40 * i).to_le_bytes());
+                desc.extend((v.len() as u64).to_le_bytes());
+            }
+            emit_bytes(a, y, &desc);
+            let e = rng.below(2);
+            (POSEIDON, [0, e, p(rng, y, 16 * m), m, p(rng, res, 32)])
         }
     };
     for (k, v) in args.iter().enumerate() {

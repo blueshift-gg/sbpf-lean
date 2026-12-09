@@ -1,14 +1,19 @@
-import Sbpf.Syscalls.Curve.Field
+import Sbpf.Syscalls.Curve.Pairing
 
 /-!
-# alt_bn128 (bn254): G1 and G2 points, addition, multiplication, compression (concrete)
+# alt_bn128 (bn254): G1 and G2 points, addition, multiplication, compression, pairing (concrete)
 
 What `solana-bn254` 3.2.1 computes with `ark-bn254`/`ark-ec`/`ark-ff`/`ark-serialize`
 0.5 (sources: `solana-bn254-3.2.1/src/{lib,addition,multiplication,compression,
 pairing}.rs`, `ark-ec-0.5.0/src/models/short_weierstrass/{mod,affine,
 serialization_flags}.rs`, `ark-ff-0.5.0/src/fields/models/{fp/mod,quadratic_extension}.rs`).
-The pairing itself is not here: `sol_alt_bn128_group_op` asks the oracle for it after
-these functions parse and validate its points (`Sbpf/Syscalls/Curve.lean`).
+
+The pairing check (`pairing`) needs only *whether* the product of the pairings is 1: ark's
+optimal ate pairing and the ate pairing with loop `t - 1 = 6u²` computed here
+(`Sbpf/Syscalls/Curve/Pairing.lean`) are both non-degenerate bilinear maps
+`G1 × G2 → μ_r`, hence powers of each other by an exponent prime to `r`, so a product of
+either is 1 exactly when the other is (non-degeneracy of this one: `Sbpf/Test/Curve.lean`
+checks `e(G1, G2) ≠ 1`).
 
 Encoding (little-endian, the crate's internal form; big-endian inputs and outputs have
 every 32-byte field (G1) or 64-byte `Fp2` (G2) reversed, `convert_endianness`):
@@ -101,7 +106,7 @@ def g2 (bs : Bytes) (check : Check) : Option (Pt Fp2) := do
   | .none => return q
   | .curve => if q.onCurve F2 then return q else none
   | .subgroup =>
-    if q.onCurve F2 && (Pt.mul F2 R q == .inf) then return q else none
+    if q.onCurve F2 && (Pt.mulJ F2 R q == .inf) then return q else none
 
 /-! ## Serialising -/
 
@@ -162,13 +167,29 @@ def g2Mul (be : Bool) (input : Bytes) : Option Bytes := do
   let k := leNat (conv be 32 (slice input 128 32))
   return conv be 64 (g2Bytes (p.mul F2 k))
 
-/-- The input checks of `alt_bn128_versioned_pairing(V1)`: a multiple of 192 bytes,
-every G1 and G2 point valid (`try_into`). The product of the pairings is the oracle's. -/
-def pairingValid (be : Bool) (input : Bytes) : Bool :=
-  input.length % 192 == 0 &&
-    (List.range (input.length / 192)).all fun i =>
-      (g1 (conv be 32 (slice input (192 * i) 64)) true).isSome &&
-        (g2 (conv be 64 (slice input (192 * i + 64) 128)) .subgroup).isSome
+/-- The tower over bn254's `F_p` (`ξ = 9 + u`). -/
+def tower : Tower := ⟨P, (9, 1)⟩
+
+/-- The BN parameter `u` (`ark_bn254::Config::X`). -/
+def U : Nat := 4965661367192848881
+
+/-- The ate pairing's loop: `t - 1 = 6u²`. -/
+def ateLoop : Nat := 6 * U * U
+
+/-- `alt_bn128_versioned_pairing(V1)`: a multiple of 192 bytes, every G1 and G2 point
+valid (`try_into`: on the curve, G2 in the subgroup); the result is 1 if the product of
+the pairings is 1 (no pairs: 1) else 0, as a 32-byte integer. -/
+def pairing (be : Bool) (input : Bytes) : Option Bytes := do
+  if input.length % 192 != 0 then none
+  let pairs ← (List.range (input.length / 192)).mapM fun i => do
+    let a ← g1 (conv be 32 (slice input (192 * i) 64)) true
+    let b ← g2 (conv be 64 (slice input (192 * i + 64) 128)) .subgroup
+    pure (a, b)
+  let f := pairs.foldl (fun acc ab => match ab with
+    | (.pt x y, b@(.pt _ _)) => tower.mul acc (tower.miller F2 false ateLoop (x, y) b)
+    | _ => acc) Tower.one
+  let v := if tower.finalExp R 1 f == Tower.one then 1 else 0
+  return if be then beBytes 32 v else leBytes 32 v
 
 /-- `alt_bn128_g1_compress_{be,le}`: exactly 64 bytes, `Validate::No`. -/
 def g1Compress (be : Bool) (input : Bytes) : Option Bytes := do
