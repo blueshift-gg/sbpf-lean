@@ -1,5 +1,5 @@
 import Sbpf.Syscalls.Log
-import Sbpf.Syscalls.Cpi.Pda
+import Sbpf.Syscalls.Pda
 
 /-!
 # Cross-program invocation (group D)
@@ -27,17 +27,23 @@ reports a status mismatch), so the caller side's effect on the callee is compare
 
 ## Accounts and memory under direct mapping
 
-With `account_data_direct_mapping` an account's data is not copied into the input
-region: the caller's data region (`bindings`) maps the account's own buffer. The model
-keeps the transaction accounts in `CpiState.accounts` and the data of a bound account in
-memory: at each CPI the bound regions are read back into the accounts (`syncData`), and
-`update_caller_account_region` writes the account's data into memory and replaces the
-region (length = data length, writable iff the caller may change the data). Assumptions
-(shared with the input serialization model, group E): the caller does not access its
-account data regions beyond their length (the transaction context's access-violation
-handler, which grows a writable account on such a store, is not modelled), an account's
-data buffer is never shared (`is_shared()` is false: the accounts are not loaded from an
-accounts database), and data buffers are 16-aligned on the host (`hostOff = 0`).
+The caller's input is the serialized input of group E (`Sbpf/Input.lean`, note §4.5):
+`env.input.metas` is `accounts_metadata`, and an account's data is not in the input
+buffer but in its data region, which maps the account's own buffer (direct mapping). The
+model keeps the transaction accounts in `CpiState.accounts` (lamports and owner as the
+runtime holds them, which the caller's header fields need not match) and takes the data
+of every account whose region carries it as payload (`Region.account`: the caller may
+change it) from memory, of the region's length (`syncData`): the account's data length
+is its region's length throughout (the access-violation handler, `Sbpf.accountGrow`,
+grows both). `resize_delta` is `sys.input.resizeDelta`, which the handler, the
+caller-side `set_data_length` and the callee update. `update_caller_account_region`
+writes the account's data into memory and replaces the region as
+`create_memory_region_of_account` builds it: length = data length, payload and
+writability iff the caller may change the data (a shared buffer starts read-only on the
+host but the handler unshares it, so the model, as group E's, calls it writable; note
+§4.5.3), host offset 0 for non-empty data (the system allocators' 16-byte alignment; an
+empty buffer is never translated). The bytes the region later exposes by growth are zero
+(`Sbpf.accountGrow`).
 -/
 
 namespace Sbpf.Cpi
@@ -197,7 +203,7 @@ def translateSigners (programId : Bytes) (addr : BitVec 64) (len : Nat) : SysM (
         let n := (← readU64 (sp + BitVec.ofNat 64 (16 * k + 8))).toNat
         let _ ← translateSlice false p n 1 1
         readMem p n
-      match createProgramAddress seeds programId with
+      match Crypto.createProgramAddress seeds programId with
       | some a => pure a
       | none => sysFail
 
@@ -221,12 +227,6 @@ def getAccounts : SysM (List CpiAccount) := fun s =>
 def setAccounts (as : List CpiAccount) : SysM Unit := fun s =>
   .ok ((), { s with sys := { s.sys with cpi := { s.sys.cpi with accounts := some as } } })
 
-def getBindings : SysM (List (BitVec 64 × Nat)) := fun s =>
-  .ok (s.sys.cpi.bindings.getD s.env.cpi.bindings, s)
-
-def setBindings (bs : List (BitVec 64 × Nat)) : SysM Unit := fun s =>
-  .ok ((), { s with sys := { s.sys with cpi := { s.sys.cpi with bindings := some bs } } })
-
 /-- The account at transaction index `t`. -/
 def account (t : Nat) : SysM CpiAccount := do
   match (← getAccounts)[t]? with
@@ -236,17 +236,15 @@ def account (t : Nat) : SysM CpiAccount := do
 def setAccount (t : Nat) (a : CpiAccount) : SysM Unit := do
   setAccounts ((← getAccounts).set t a)
 
-/-- The region starting exactly at `a`. -/
-def regionAt (rs : List Region) (a : BitVec 64) : Option Region := rs.find? (·.start == a)
-
-/-- Read the data regions back into the accounts they map (the caller may have written
-them since the last CPI). -/
+/-- Read the data regions with a payload back into their accounts (the caller may have
+written them, or grown them through the access-violation handler, since the
+serialization or the last CPI). -/
 def syncData : SysM Unit := do
   let s ← get
-  for (start, t) in ← getBindings do
-    if let some r := regionAt s.regions start then
+  for r in s.regions do
+    if let some t := r.account then
       if let some a := (← getAccounts)[t]? then
-        setAccount t { a with data := readBytes s.mem start r.len }
+        setAccount t { a with data := readBytes s.mem r.start r.len }
 
 /-- `find_index_of_account`: the first transaction account with key `k`. -/
 def findAccount (as : List CpiAccount) (k : Bytes) : Option Nat := as.findIdx? (·.key == k)
@@ -269,12 +267,14 @@ def lamportsDelta : SysM Int := do
   let init := (← getEnv).cpi.accounts
   pure ((now.map (·.lamports)).sum - (init.map (·.lamports)).sum : Int)
 
-/-- `Σ data length - Σ data length at the start` (`resize_delta`, which every length
-change updates). -/
-def resizeDelta : SysM Int := do
-  let now ← getAccounts
-  let init := (← getEnv).cpi.accounts
-  pure ((now.map (·.data.length)).sum - (init.map (·.data.length)).sum : Int)
+/-- `resize_delta` (txc/transaction_accounts.rs:295-325): group E's
+`sys.input.resizeDelta`. -/
+def resizeDelta : SysM Int := fun s => .ok (s.sys.input.resizeDelta, s)
+
+/-- Add to `resize_delta`. -/
+def addResizeDelta (d : Int) : SysM Unit := modify fun s =>
+  { s with sys := { s.sys with input := { s.sys.input with
+      resizeDelta := s.sys.input.resizeDelta + d } } }
 
 /-- `can_data_be_changed` for caller instruction account `ci`. -/
 def canChange (ci : Nat) (a : CpiAccount) : SysM Bool := do
@@ -366,53 +366,53 @@ lamports address), which is translated for store, as is the owner; the data `Ref
 value (below the input region) is a `&[u8]` whose pointer must be the serialized data
 address, and whose length field (8 bytes further, also below the input region) is
 translated for store without the alignment check. -/
-def fromAccountInfo (info : BitVec 64) (m : CpiMeta) : SysM CallerAccount := do
+def fromAccountInfo (info : BitVec 64) (m : AccountMeta) : SysM CallerAccount := do
   let keyPtr ← readU64 info
   let lamportsRc ← readU64 (info + 8)
   let dataRc ← readU64 (info + 16)
   let ownerPtr ← readU64 (info + 24)
-  checkPtr "key" keyPtr m.keyAddr
-  checkPtr "owner" ownerPtr m.ownerAddr
+  checkPtr "key" keyPtr (BitVec.ofNat 64 m.vmKeyAddr)
+  checkPtr "owner" ownerPtr (BitVec.ofNat 64 m.vmOwnerAddr)
   let lp := lamportsRc + rcValueOff
   let _ ← translateType false lp 8 8
   let lamportsPtr ← readU64 lp
   ensure (lp < mmInputStart)
-  checkPtr "lamports" lamportsPtr m.lamportsAddr
+  checkPtr "lamports" lamportsPtr (BitVec.ofNat 64 m.vmLamportsAddr)
   let _ ← translateType true lamportsPtr 8 8
   let _ ← translateType true ownerPtr 32 1
   let dp := dataRc + rcValueOff
   ensure (dp < mmInputStart)
   let _ ← translateType false dp 16 8
   let dataPtr ← readU64 dp
-  checkPtr "data" dataPtr m.dataAddr
+  checkPtr "data" dataPtr (BitVec.ofNat 64 m.vmDataAddr)
   let lenAddr := sat (dp.toNat + 8)
   ensure (lenAddr < mmInputStart)
   let _ ← translateType true lenAddr 8 1
-  checkLen lenAddr m.origLen
+  checkLen lenAddr m.originalDataLen
   pure { lamportsAddr := lamportsPtr, ownerAddr := ownerPtr, dataAddr := dataPtr, lenAddr,
-         origLen := m.origLen }
+         origLen := m.originalDataLen }
 
 /-- `CallerAccount::from_sol_account_info` (rt/cpi.rs:408-536) for the `SolAccountInfo` at
 `info` (56 bytes: key_addr, lamports_addr, data_len, data_addr, owner_addr, …): the four
 pointers must be the serialized ones (key, owner, lamports, data in that order); lamports
 and owner are translated for store; the `data_len` field (below the input region) is
 translated for store without the alignment check. -/
-def fromSolAccountInfo (info : BitVec 64) (m : CpiMeta) : SysM CallerAccount := do
+def fromSolAccountInfo (info : BitVec 64) (m : AccountMeta) : SysM CallerAccount := do
   let keyAddr ← readU64 info
   let lamportsAddr ← readU64 (info + 8)
   let dataAddr ← readU64 (info + 24)
   let ownerAddr ← readU64 (info + 32)
-  checkPtr "key" keyAddr m.keyAddr
-  checkPtr "owner" ownerAddr m.ownerAddr
-  checkPtr "lamports" lamportsAddr m.lamportsAddr
-  checkPtr "data" dataAddr m.dataAddr
+  checkPtr "key" keyAddr (BitVec.ofNat 64 m.vmKeyAddr)
+  checkPtr "owner" ownerAddr (BitVec.ofNat 64 m.vmOwnerAddr)
+  checkPtr "lamports" lamportsAddr (BitVec.ofNat 64 m.vmLamportsAddr)
+  checkPtr "data" dataAddr (BitVec.ofNat 64 m.vmDataAddr)
   let _ ← translateType true lamportsAddr 8 8
   let _ ← translateType true ownerAddr 32 1
   let lenAddr := sat (info.toNat + 16)
   ensure (lenAddr < mmInputStart)
   let _ ← translateType true lenAddr 8 1
-  checkLen lenAddr m.origLen
-  pure { lamportsAddr, ownerAddr, dataAddr, lenAddr, origLen := m.origLen }
+  checkLen lenAddr m.originalDataLen
+  pure { lamportsAddr, ownerAddr, dataAddr, lenAddr, origLen := m.originalDataLen }
 
 /-- The two C/Rust ABIs. -/
 inductive Abi
@@ -456,7 +456,7 @@ def translateAccounts (abi : Abi) (addr : BitVec 64) (len : Nat) (callee : List 
         msg s!"Instruction references an unknown account {b58 a.key}"
         sysFail
       | some p =>
-        let m ← match env.cpi.metas[ci]? with
+        let m ← match env.input.metas[ci]? with
           | some m => pure m
           | none => do
             msg s!"Internal error: index mismatch for account {b58 a.key}"
@@ -488,6 +488,7 @@ def setDataLength (ci t n : Nat) : SysM Unit := do
   ensure ((← resizeDelta) + ((n : Int) - a.data.length) ≤ maxGrowthPerTx)
   ensure (← canChange ci a)
   if a.data.length ≠ n then
+    addResizeDelta ((n : Int) - a.data.length)
     setAccount t { a with data := a.data.take n ++ List.replicate (n - a.data.length) 0 }
 
 /-- `set_owner` (txc/instruction_accounts.rs:91-112): owned by the caller program, writable,
@@ -548,6 +549,8 @@ def callee (pid : Bytes) (ias : List CpiIxAccount) (data : Bytes) : SysM Unit :=
   modify fun s => { s with cu := s.cu - r.consumed, returnData := r.returnData,
                            sys := { s.sys with returnProgram := r.returnProgram } }
   ensure r.ok
+  -- every length change of the callee went through `update_accounts_resize_delta`
+  addResizeDelta ((r.post.map (·.data.length)).sum - (r.pre.map (·.data.length)).sum : Int)
   setAccounts r.post
 
 /-- `TransactionContext::pop` (txc/transaction.rs:461-486): the lamports must balance. -/
@@ -587,11 +590,12 @@ def updateRegion (ta : Translated) : SysM Unit := do
   let next := (s.regions.filter (·.start > r.start)).foldl (fun m r' => min m r'.start.toNat)
     (u64Max + 1)
   ensure (r.start.toNat + a.data.length ≤ next)
-  let r' : Region := { r with len := a.data.length, writable := w, hostOff := 0 }
-  let bs ← getBindings
-  set { s with regions := s.regions.map (fun x => if x == r then r' else x),
+  let r' : Region :=
+    { r with len := a.data.length, writable := w,
+             hostOff := if a.data.isEmpty then r.hostOff else 0,
+             account := if w then some ta.txIdx else none }
+  set { s with regions := replaceRegion s.regions r r',
                mem := writeBytes s.mem r.start a.data }
-  setBindings ((bs.filter (·.1 != r.start)) ++ [(r.start, ta.txIdx)])
 
 /-! ## `cpi_common` (rt/cpi.rs:773-892) -/
 
@@ -625,12 +629,11 @@ def invoke (abi : Abi) : SysM Unit := do
     if ta.region then updateRegion ta
   ret 0
 
-/-- What a call may write in the case's memory (`sbpf-run`): every writable region except
-the account data regions (whose final contents the differential test compares
-separately, `Sbpf/Run/Cpi.lean`). -/
+/-- What a call may write in the case's memory (`sbpf-run`): every writable region below
+the input region (the input regions' final state is compared separately,
+`Sbpf/Run/Cpi.lean`). -/
 def writes (s : State) : List (Nat × Nat) :=
-  let bound := (s.sys.cpi.bindings.getD s.env.cpi.bindings).map (·.1)
-  (s.regions.filter fun r => r.writable && !bound.contains r.start).map
+  (s.regions.filter fun r => r.writable && r.start < mmInputStart).map
     fun r => (r.start.toNat, r.len)
 
 /-- `sol_invoke_signed_c`. -/

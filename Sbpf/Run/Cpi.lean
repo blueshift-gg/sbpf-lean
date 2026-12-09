@@ -8,8 +8,6 @@ import Sbpf.Memory
 "cpi": {
   "accounts": [{"key": hex32, "lamports": n, "owner": hex32, "data": hex, "executable": b}],
   "caller": [[index, signer, writable], ...],
-  "meta": [[key_addr, owner_addr, lamports_addr, data_addr, original_len], ...],
-  "bindings": [[region_start, index], ...],
   "stack": [hex32, ...], "trace_called": n, "trace_capacity": n, "stack_capacity": n,
   "precompiles": [hex32, ...],
   "callees": [{"program": hex32, "height": n, "accounts": [[index, signer, writable]],
@@ -17,9 +15,13 @@ import Sbpf.Memory
                "return_program": hex32, "return_data": hex, "post": [account]}] }
 ```
 
-Output on exit: `"cpi_regions": [[start, len, writable, hex], ...]`, the final account
-data regions (one per binding of the environment, by start; `null` if no region starts
-there any more).
+The serialized metadata is group E's `env.input.metas` (`Sbpf/Run/Input.lean`), and the
+input regions (headers and account data, with their payloads) are ordinary regions of
+the case.
+
+Output on exit, for a case with transaction accounts: `"cpi_regions": [[start, len,
+writable, account | null, host_off, hex], ...]`, every region at or above
+`MM_INPUT_START` in address order (`host_off` 0 for an empty region).
 -/
 
 namespace Sbpf.Run.Cpi
@@ -51,17 +53,8 @@ def parseCallee (j : Json) : Except String CalleeRun := do
            post := ← (← arrD j "post").toList.mapM parseAccount }
 
 def parseEnv (j : Json) : Except String CpiEnv := do
-  let metas ← (← arrD j "meta").toList.mapM fun m => do
-    let a ← m.getArr?
-    let n := fun (i : Nat) => do return BitVec.ofNat 64 (← a[i]!.getNat?)
-    return ({ keyAddr := ← n 0, ownerAddr := ← n 1, lamportsAddr := ← n 2, dataAddr := ← n 3,
-              origLen := ← a[4]!.getNat? } : CpiMeta)
-  let bindings ← (← arrD j "bindings").toList.mapM fun b => do
-    let a ← b.getArr?
-    return (BitVec.ofNat 64 (← a[0]!.getNat?), ← a[1]!.getNat?)
   return { accounts := ← (← arrD j "accounts").toList.mapM parseAccount,
            caller := ← (← arrD j "caller").toList.mapM parseIxAccount,
-           metas, bindings,
            stack := ← parseKeys j "stack",
            traceCalled := ← natD j "trace_called" 1,
            traceCapacity := ← natD j "trace_capacity" 64,
@@ -69,14 +62,15 @@ def parseEnv (j : Json) : Except String CpiEnv := do
            precompiles := ← parseKeys j "precompiles",
            callees := ← (← arrD j "callees").toList.mapM parseCallee }
 
-/-- Extra fields of the outcome, from the final state: the account data regions. -/
+/-- Extra fields of the outcome, from the final state: the input regions. -/
 def output (s : State) : List (String × Json) :=
-  if s.env.cpi.bindings.isEmpty then [] else
+  if s.env.cpi.accounts.isEmpty then [] else
   let J := fun {α} [Lean.ToJson α] (x : α) => Lean.toJson x
-  [("cpi_regions", Json.arr (s.env.cpi.bindings.toArray.map fun (start, _) =>
-    match s.regions.find? (·.start == start) with
-    | some r => Json.arr #[J start.toNat, J r.len, J r.writable,
-                           J (toHex (readBytes s.mem start r.len))]
-    | none => Json.null))]
+  let rs := (s.regions.filter (·.start ≥ mmInputStart)).toArray.qsort (·.start < ·.start)
+  [("cpi_regions", Json.arr (rs.map fun r =>
+    Json.arr #[J r.start.toNat, J r.len, J r.writable,
+               match r.account with | some t => J t | none => Json.null,
+               J (if r.len = 0 then 0 else r.hostOff % 16),
+               J (toHex (readBytes s.mem r.start r.len))]))]
 
 end Sbpf.Run.Cpi

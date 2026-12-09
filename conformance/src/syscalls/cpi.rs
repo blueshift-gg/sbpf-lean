@@ -14,18 +14,19 @@
 //! records against its own caller-side computation, so what the caller side
 //! does before the call is compared too.
 //!
-//! A case's `CpiEnv` gives the transaction accounts' states (by position in
-//! `Env::tx.accounts`), the serialized account metadata of the caller's
-//! memory context, and the account data regions: regions that map an
-//! account's own data buffer (`create_memory_region_of_account`, as the
-//! serializer builds them with `account_data_direct_mapping`). `vm::run_env`
-//! adds those regions to the mapping (`data_regions`), passes the metadata
-//! (`metadata`), and after the run reads the final data regions back
-//! (`observe`); the difftest compares them with the model's (`compare`,
-//! `vm_byte`). The serialized key / owner / lamports / length fields live in
-//! ordinary case regions ("headers"), laid out like the serializer's
-//! (key, owner, lamports, length, then the data region; the next account a
-//! `MAX_PERMITTED_DATA_INCREASE` gap further).
+//! The caller's input is the real one: `vm::run_env` maps the regions of the
+//! real `serialize_parameters` on the current instruction (`input_regions`:
+//! header slices of the serializer's buffer and the accounts' data regions,
+//! with the transaction context's access-violation handler) and passes its
+//! `accounts_metadata` to the memory context (`metadata`). The model gets the
+//! same regions (`model_regions`, with their payloads and host offsets) and
+//! metadata (`input_env`, group E's `env.input.metas`). A case may edit the
+//! serialized header fields before the program starts (`CpiEnv::pre`, what a
+//! program's stores there would do) and, for checks the real layout cannot
+//! reach, override metadata entries (`CpiEnv::meta_edits`, `meta_len`).
+//! After a successful run every region at or above `MM_INPUT_START` is read
+//! back from the final mapping (`observe`) and compared with the model's
+//! (`compare`, `vm_byte`).
 
 use std::{cell::RefCell, sync::Arc};
 
@@ -36,12 +37,13 @@ use solana_program_runtime::{
     invoke_context::InvokeContext,
     memory_context::SerializedAccountMetadata,
     program_cache_entry::ProgramCacheEntry,
-    serialization::create_memory_region_of_account,
+    serialization::serialize_parameters,
     stable_log,
 };
 use solana_pubkey::Pubkey;
 use solana_sbpf::{
-    ebpf::{MM_HEAP_START, MM_INPUT_START, MM_STACK_START},
+    aligned_memory::AlignedMemory,
+    ebpf::{self, MM_HEAP_START, MM_INPUT_START, MM_STACK_START},
     error::EbpfError,
     memory_region::MemoryRegion,
     program::BuiltinFunctionDefinition,
@@ -58,6 +60,9 @@ use crate::{
 
 pub const INVOKE_C: u32 = hash("sol_invoke_signed_c");
 pub const INVOKE_RUST: u32 = hash("sol_invoke_signed_rust");
+
+/// `MAX_PERMITTED_DATA_INCREASE`.
+const GROWTH: u64 = 10 * 1024;
 
 /* ------------------------------------------------------------------------ */
 /* The environment.                                                         */
@@ -76,6 +81,10 @@ pub struct Acct {
     /// loader).
     #[serde(default)]
     pub builtin: bool,
+    /// Keep a second reference to the data while the case runs, so that the
+    /// account is `is_shared()` (as for accounts loaded from a database).
+    #[serde(default)]
+    pub shared: bool,
 }
 
 /// `SerializedAccountMetadata` of one caller instruction account.
@@ -105,19 +114,29 @@ pub enum Op {
 /// The group's part of a case's environment.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CpiEnv {
-    /// The states of `Env::tx.accounts`, by position (missing: default).
+    /// The states of `Env::tx.accounts`, by position (missing: default). A
+    /// case with accounts gets the serialized input of its current
+    /// instruction.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accounts: Vec<Acct>,
-    /// The caller memory context's account metadata, by index in the
-    /// current instruction.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub meta: Vec<Meta>,
-    /// Account data regions: (start, transaction index of the account).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub data: Vec<(u64, u16)>,
     /// What every `Callee` invocation does.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub script: Vec<Op>,
+    /// Also run the `Callee` for the caller program itself (registered as
+    /// its loader, the upgradeable loader), so that the program can invoke
+    /// itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub self_callee: bool,
+    /// Bytes written into the serialized header fields before the program
+    /// starts: (address, bytes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre: Vec<(u64, crate::env::Hex)>,
+    /// Metadata entries replaced (index in the instruction, entry).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub meta_edits: Vec<(usize, Meta)>,
+    /// Keep only the first `n` metadata entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta_len: Option<usize>,
 }
 
 impl CpiEnv {
@@ -130,17 +149,30 @@ fn native_loader() -> [u8; 32] {
     solana_sdk_ids::native_loader::id().to_bytes()
 }
 
+thread_local! {
+    /// Second references to the shared accounts' data of the last context.
+    static KEEP: RefCell<Vec<solana_account::AccountSharedData>> = const { RefCell::new(Vec::new()) };
+}
+
 /// The `AccountSharedData` of `Env::tx.accounts[i]` (`vm::with_env!`).
 pub fn account(env: &CpiEnv, i: usize) -> solana_account::AccountSharedData {
+    if i == 0 {
+        KEEP.with(|k| k.borrow_mut().clear());
+    }
     let a = env.accounts.get(i).cloned().unwrap_or_default();
-    solana_account::Account {
+    let shared = a.shared;
+    let d: solana_account::AccountSharedData = solana_account::Account {
         lamports: a.lamports,
         data: a.data,
         owner: Pubkey::new_from_array(a.owner),
         executable: a.executable,
         rent_epoch: 0,
     }
-    .into()
+    .into();
+    if shared {
+        KEEP.with(|k| k.borrow_mut().push(d.clone()));
+    }
+    d
 }
 
 /* ------------------------------------------------------------------------ */
@@ -153,6 +185,10 @@ thread_local! {
     static RECORDS: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
     /// What the last reference run ended with (for `classify`).
     static LAST: RefCell<Last> = RefCell::new(Last::default());
+    /// The serializer's buffer of the current run (the header regions map it).
+    static BUFFER: RefCell<Option<AlignedMemory<{ ebpf::HOST_ALIGN }>>> = const { RefCell::new(None) };
+    /// The metadata of the current run.
+    static METAS: RefCell<Vec<SerializedAccountMetadata>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The end of the last reference run.
@@ -268,13 +304,20 @@ fn callee(ic: &mut InvokeContext) -> Result<(), InstructionError> {
         Err(e) => logs.push(format!("Program {program} failed: {e}")),
     }
     let (rp, rd) = ic.transaction_context.get_return_data();
+    // `BuiltinProgramsMustConsumeComputeUnits` applies when the program is the
+    // builtin itself (owned by the native loader)
+    let native = ic
+        .transaction_context
+        .get_current_instruction_context()?
+        .get_program_owner()?
+        == solana_sdk_ids::native_loader::id();
     let record = json!({
         "program": hexser::encode(program.as_ref()),
         "height": height,
         "accounts": accounts,
         "data": hexser::encode(&data),
         "pre": pre,
-        "ok": result.is_ok() && consumed > 0,
+        "ok": result.is_ok() && (consumed > 0 || !native),
         "consumed": consumed,
         "logs": logs.iter().map(|l| hexser::encode(l.as_bytes())).collect::<Vec<_>>(),
         "return_program": hexser::encode(rp.as_ref()),
@@ -293,23 +336,26 @@ solana_program_runtime::declare_process_instruction!(Callee, 0, |invoke_context|
 /// and install the script.
 pub fn configure(ic: &mut Ctx2, env: &CpiEnv) -> Result<(), String> {
     SCRIPT.with(|s| *s.borrow_mut() = env.script.clone());
+    let entry = || Arc::new(ProgramCacheEntry::new_builtin(0, Callee::register));
     for (i, a) in env.accounts.iter().enumerate() {
         if a.builtin {
             let key = *ic
                 .transaction_context
                 .get_key_of_account_at_index(2 + i as u16)
                 .map_err(|e| format!("builtin {i}: {e:?}"))?;
-            ic.program_cache_for_tx_batch.replenish(
-                key,
-                Arc::new(ProgramCacheEntry::new_builtin(0, Callee::register)),
-            );
+            ic.program_cache_for_tx_batch.replenish(key, entry());
         }
+    }
+    if env.self_callee {
+        // the caller program's owner, whose builtin runs it
+        ic.program_cache_for_tx_batch
+            .replenish(solana_sdk_ids::bpf_loader_upgradeable::id(), entry());
     }
     Ok(())
 }
 
 /* ------------------------------------------------------------------------ */
-/* Memory: data regions, metadata, observation.                             */
+/* Memory: the serialized input, metadata, observation.                     */
 /* ------------------------------------------------------------------------ */
 
 /// Start of a reference run.
@@ -317,50 +363,108 @@ pub fn begin_run() {
     RECORDS.with(|r| r.borrow_mut().clear());
 }
 
-/// The account data regions of `env`, mapping the accounts' buffers
-/// (`create_memory_region_of_account` on the current instruction's account).
-pub fn data_regions(ic: &mut Ctx2, env: &CpiEnv, mrs: &mut Vec<MemoryRegion>) {
-    for &(vaddr, t) in &env.data {
-        let c = ic
-            .transaction_context
-            .get_current_instruction_context()
-            .unwrap();
-        let i = c
-            .get_index_of_account_in_instruction(t)
-            .expect("a data region's account is a caller instruction account");
-        let mut a = c.try_borrow_instruction_account(i).unwrap();
-        assert!(!a.is_shared());
-        mrs.push(create_memory_region_of_account(&mut a, vaddr).unwrap());
+/// The real serialized input of the current instruction (`serialize_parameters`
+/// with the `all_enabled` features), the header edits of `env` applied: the
+/// buffer, the regions, the metadata (with `env`'s overrides).
+fn serialize(
+    ic: &Ctx2,
+    env: &CpiEnv,
+) -> (
+    AlignedMemory<{ ebpf::HOST_ALIGN }>,
+    Vec<MemoryRegion>,
+    Vec<SerializedAccountMetadata>,
+) {
+    let c = ic
+        .transaction_context
+        .get_current_instruction_context()
+        .unwrap();
+    let (buf, regions, mut metas, _) = serialize_parameters(&c, true, true, true).unwrap();
+    for (addr, crate::env::Hex(bytes)) in &env.pre {
+        let r = regions
+            .iter()
+            .find(|r| {
+                let v = r.vm_addr_range();
+                r.access_violation_handler_payload.is_none()
+                    && *addr >= v.start
+                    && addr + bytes.len() as u64 <= v.end
+            })
+            .expect("a header edit lies in one header region");
+        let o = (addr - r.vm_addr_range().start) as usize;
+        let host = r.host_buffer().ptr_mut().cast::<u8>();
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), host.add(o), bytes.len()) };
     }
+    for (k, m) in &env.meta_edits {
+        let e = &mut metas[*k];
+        e.vm_key_addr = m.key;
+        e.vm_owner_addr = m.owner;
+        e.vm_lamports_addr = m.lamports;
+        e.vm_data_addr = m.data;
+        e.original_data_len = m.len as usize;
+    }
+    if let Some(n) = env.meta_len {
+        metas.truncate(n);
+    }
+    (buf, regions, metas)
 }
 
-/// The caller memory context's `accounts_metadata`.
-pub fn metadata(env: &CpiEnv) -> Vec<SerializedAccountMetadata> {
-    env.meta
-        .iter()
-        .map(|m| SerializedAccountMetadata {
-            vm_addr: m.key,
-            original_data_len: m.len as usize,
-            vm_data_addr: m.data,
-            vm_key_addr: m.key,
-            vm_lamports_addr: m.lamports,
-            vm_owner_addr: m.owner,
-        })
-        .collect()
+/// A case with an input (transaction accounts).
+fn has_input(env: &CpiEnv) -> bool {
+    !env.accounts.is_empty()
 }
 
-/// A final account data region: start, length, writable, contents (`None`:
-/// no region starts there any more).
-pub type DataRegion = Option<(u64, u64, bool, Vec<u8>)>;
+/// Map the serialized input of a CPI case (`vm::run_env`); the buffer and
+/// the metadata are kept for the run.
+pub fn input_regions(ic: &mut Ctx2, env: &CpiEnv, mrs: &mut Vec<MemoryRegion>) {
+    METAS.with(|m| m.borrow_mut().clear());
+    if !has_input(env) {
+        return;
+    }
+    let (buf, regions, metas) = serialize(ic, env);
+    mrs.extend(regions);
+    BUFFER.with(|b| *b.borrow_mut() = Some(buf));
+    METAS.with(|m| *m.borrow_mut() = metas);
+}
 
-/// The final account data regions of a run, one per `CpiEnv::data`.
+/// The caller memory context's `accounts_metadata` (after `input_regions`).
+pub fn metadata(_env: &CpiEnv) -> Vec<SerializedAccountMetadata> {
+    METAS.with(|m| m.borrow().clone())
+}
+
+/// A region as the model sees it: start, length, writable (host-mutable or
+/// with a payload, note §4.5.3), payload, host offset mod 16 (0 when empty),
+/// contents.
+pub type InputRegion = (u64, u64, bool, Option<u64>, u64, Vec<u8>);
+
+fn input_region(r: &MemoryRegion) -> InputRegion {
+    let host = r.host_buffer();
+    let bytes = unsafe { &*host.ptr() }.to_vec();
+    let payload = r.access_violation_handler_payload.map(|p| p as u64);
+    let off = if bytes.is_empty() {
+        0
+    } else {
+        host.ptr().cast::<u8>() as usize as u64 % 16
+    };
+    (
+        r.vm_addr_range().start,
+        bytes.len() as u64,
+        host.is_mutable() || payload.is_some(),
+        payload,
+        off,
+        bytes,
+    )
+}
+
+/// The final input regions of a run (every region at or above
+/// `MM_INPUT_START`, in address order).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Observed {
-    pub regions: Vec<DataRegion>,
+    pub regions: Vec<InputRegion>,
 }
 
-/// After a reference run: read the data regions back, and remember the end
-/// of the run for `classify`.
+/// After a reference run: read the input regions back (on success: after a
+/// failure the runtime discards the memory, and a region may still point to
+/// a buffer the callee reallocated), and remember the end of the run for
+/// `classify`.
 pub fn observe(ic: &InvokeContext, env: &CpiEnv, result: &Result<u64, EbpfError>) -> Observed {
     let mut last = Last {
         records: RECORDS.with(|r| r.borrow().clone()),
@@ -376,48 +480,36 @@ pub fn observe(ic: &InvokeContext, env: &CpiEnv, result: &Result<u64, EbpfError>
         }
     }
     LAST.with(|l| *l.borrow_mut() = last);
-    // After a failure the runtime discards the memory, and a data region may
-    // still point to a buffer the callee reallocated.
-    if result.is_err() {
+    if result.is_err() || !has_input(env) {
         return Observed::default();
     }
     let Ok(mapping) = ic.memory_contexts.memory_mapping() else {
         return Observed::default();
     };
-    let regions = env
-        .data
+    let mut regions: Vec<InputRegion> = mapping
+        .get_regions()
         .iter()
-        .map(|&(vaddr, _)| {
-            mapping
-                .get_regions()
-                .iter()
-                .find(|r| r.vm_addr_range().start == vaddr)
-                .map(|r| {
-                    let host = r.host_buffer();
-                    let w = host.is_mutable();
-                    let bytes = unsafe { &*host.ptr() }.to_vec();
-                    (vaddr, bytes.len() as u64, w, bytes)
-                })
-        })
+        .filter(|r| r.vm_addr_range().start >= MM_INPUT_START)
+        .map(input_region)
         .collect();
+    regions.sort_by_key(|r| r.0);
     Observed { regions }
 }
 
-/// The byte at `addr` in the final account data regions.
+/// The byte at `addr` in the final input regions.
 pub fn vm_byte(o: &Observed, addr: u64) -> Option<u8> {
-    o.regions
-        .iter()
-        .flatten()
-        .find_map(|(s, n, _, b)| (addr >= *s && addr - *s < *n).then(|| b[(addr - *s) as usize]))
+    o.regions.iter().find_map(|(s, n, _, _, _, b)| {
+        (addr >= *s && addr - *s < *n).then(|| b[(addr - *s) as usize])
+    })
 }
 
-/// Differences between the model's final data regions (`cpi_regions`) and
+/// Differences between the model's final input regions (`cpi_regions`) and
 /// the VM's.
 pub fn compare(o: &Observed, m: &Value) -> Vec<String> {
     if o.regions.is_empty() {
         return Vec::new();
     }
-    let ours: Vec<DataRegion> = m["cpi_regions"]
+    let ours: Vec<Option<InputRegion>> = m["cpi_regions"]
         .as_array()
         .map(|a| {
             a.iter()
@@ -427,66 +519,75 @@ pub fn compare(o: &Observed, m: &Value) -> Vec<String> {
                         e[0].as_u64()?,
                         e[1].as_u64()?,
                         e[2].as_bool()?,
-                        hexser::decode(e[3].as_str()?).ok()?,
+                        e[3].as_u64(),
+                        e[4].as_u64()?,
+                        hexser::decode(e[5].as_str()?).ok()?,
                     ))
                 })
                 .collect()
         })
         .unwrap_or_default();
-    if ours != o.regions {
-        let show = |v: &[DataRegion]| {
+    let vm: Vec<Option<InputRegion>> = o.regions.iter().cloned().map(Some).collect();
+    if ours != vm {
+        let show = |v: &[Option<InputRegion>]| {
             v.iter()
                 .map(|r| match r {
-                    Some((s, n, w, b)) => format!("{s:#x}+{n} w={w} {}", hexser::encode(b)),
-                    None => "none".into(),
+                    Some((s, n, w, p, h, b)) => {
+                        format!("{s:#x}+{n} w={w} acct={p:?} off={h} {}", hexser::encode(b))
+                    }
+                    None => "?".into(),
                 })
                 .collect::<Vec<_>>()
         };
         vec![format!(
-            "cpi data regions: model {:?}, vm {:?}",
+            "cpi input regions: model {:?}, vm {:?}",
             show(&ours),
-            show(&o.regions)
+            show(&vm)
         )]
     } else {
         Vec::new()
     }
 }
 
-/// The caller instruction account (first occurrence) of transaction account
-/// `t`: (signer, writable).
-fn caller_flags(env: &Env, t: u16) -> Option<(bool, bool)> {
-    env.tx
-        .current
-        .accounts
-        .iter()
-        .find(|a| a.0 == t)
-        .map(|a| (a.1, a.2))
+/// The serialized input of `env` (a fresh context): its regions and metadata.
+fn serialized(env: &Env) -> (Vec<InputRegion>, Vec<SerializedAccountMetadata>) {
+    crate::vm::with_ctx(env, |ic| {
+        let (buf, regions, metas) = serialize(ic, &env.cpi);
+        let rs = regions.iter().map(input_region).collect();
+        drop(regions);
+        drop(buf);
+        (rs, metas)
+    })
 }
 
-/// The account data regions for the model: the account's data, writable iff
-/// the caller may change it (`create_memory_region_of_account`: writable in
-/// the caller and owned by the caller program; the buffers are never shared).
+/// The input regions for the model (`difftest::Model::run`).
 pub fn model_regions(env: &Env) -> Vec<Value> {
-    env.cpi
-        .data
-        .iter()
-        .map(|&(vaddr, t)| {
-            let a = env
-                .cpi
-                .accounts
-                .get(t as usize - 2)
-                .cloned()
-                .unwrap_or_default();
-            let w = caller_flags(env, t).is_some_and(|f| f.1) && a.owner == env.program_id;
-            json!({"vaddr": vaddr, "len": a.data.len(), "writable": w,
-                   "data": hexser::encode(&a.data)})
+    if !has_input(&env.cpi) {
+        return Vec::new();
+    }
+    serialized(env)
+        .0
+        .into_iter()
+        .map(|(vaddr, len, w, p, off, data)| {
+            json!({"vaddr": vaddr, "len": len, "writable": w, "data": hexser::encode(&data),
+                   "host_off": off, "account": p})
         })
         .collect()
 }
 
+/// The model's `env.input` (group E's `InputEnv`): the metadata.
+pub fn input_env(ic: &Ctx2, env: &CpiEnv) -> Value {
+    if !has_input(env) {
+        return json!({});
+    }
+    let (_buf, _regions, metas) = serialize(ic, env);
+    json!({"metas": metas.iter().map(|m| json!([m.vm_addr, m.original_data_len, m.vm_key_addr,
+        m.vm_lamports_addr, m.vm_owner_addr, m.vm_data_addr])).collect::<Vec<_>>()})
+}
+
 /// The model's `env.cpi` object (`Sbpf/Run/Cpi.lean`): what the runtime made
 /// of the environment, and the callee records of the last reference run.
-pub fn model_env(ic: &Ctx2, env: &CpiEnv) -> Value {
+pub fn model_env(ic: &Ctx2, _env: &CpiEnv) -> Value {
     let tc = &ic.transaction_context;
     let stack: Vec<Value> = (0..tc.get_instruction_stack_height())
         .map(|l| {
@@ -497,8 +598,6 @@ pub fn model_env(ic: &Ctx2, env: &CpiEnv) -> Value {
     json!({
         "accounts": accounts_json(ic),
         "caller": ix_accounts_json(ic),
-        "meta": env.meta.iter().map(|m| json!([m.key, m.owner, m.lamports, m.data, m.len])).collect::<Vec<_>>(),
-        "bindings": env.data.iter().map(|(a, t)| json!([a, t])).collect::<Vec<_>>(),
         "stack": stack,
         "trace_called": tc.number_of_called_instructions_in_trace(),
         "trace_capacity": tc.get_instruction_trace_capacity(),
@@ -573,8 +672,33 @@ fn key_at(m: &Mem, a: u64) -> Option<[u8; 32]> {
     m.bytes(a, 32).map(|b| b.try_into().unwrap())
 }
 
-fn parse(c: &Call) -> Option<Parsed> {
+/// The case's regions and, for a case with an input, the serialized input
+/// regions (with the header edits): the memory a call's structures point to.
+fn full_regions(c: &Call) -> Option<Vec<RegionSpec>> {
     let m = c.mem?;
+    let mut v = m.regions.to_vec();
+    if has_input(&c.env.cpi) {
+        v.extend(
+            serialized(c.env)
+                .0
+                .into_iter()
+                .map(|(vaddr, len, writable, _, _, data)| RegionSpec {
+                    vaddr,
+                    len,
+                    writable,
+                    data,
+                }),
+        );
+    }
+    Some(v)
+}
+
+fn parse(c: &Call) -> Option<Parsed> {
+    let regs = full_regions(c)?;
+    let m = Mem {
+        rodata: c.mem?.rodata,
+        regions: &regs,
+    };
     let abi = Abi::of(c.h);
     let [ix, infos, infos_len, seeds, seeds_len] = c.args;
     let mut p = Parsed::default();
@@ -710,6 +834,10 @@ const COMMON: &[&str] = &[
     "ok-return-data",
     "ok-nested",
     "ok-two-calls",
+    "ok-shared",
+    "ok-after-growth",
+    "ok-self-cpi",
+    "reserve-store-after-cpi",
     // limits
     "too-many-metas",
     "data-too-long",
@@ -937,7 +1065,11 @@ fn failure_class(c: &Call, last: &Last, logs: &[String]) -> Option<&'static str>
         // whose owner changed: one the caller owns (its data is not zero)
         // or not
         let p = p?;
-        let m = c.mem?;
+        let regs = full_regions(c)?;
+        let m = Mem {
+            rodata: c.mem?.rodata,
+            regions: &regs,
+        };
         let mut owned = false;
         for i in &p.infos {
             let Some(k) = i.key else { continue };
@@ -1047,6 +1179,20 @@ fn ok_classes(c: &Call, last: &Last) -> Vec<&'static str> {
     if last.records.len() >= 2 {
         out.push("ok-two-calls");
     }
+    if env.cpi.accounts.iter().any(|a| a.shared) {
+        out.push("ok-shared");
+    }
+    let pid = hexser::encode(&env.program_id);
+    if last
+        .records
+        .iter()
+        .any(|r| r["program"].as_str() == Some(pid.as_str()))
+    {
+        out.push("ok-self-cpi");
+    }
+    if reserve_store_after(c, last) {
+        out.push("reserve-store-after-cpi");
+    }
     let init: Vec<Acct> = (0..tx_keys(env).len()).map(|t| tx_acct(env, t)).collect();
     for r in &last.records {
         let accs = |k: &str| -> Vec<(u64, Vec<u8>, Vec<u8>, bool)> {
@@ -1066,6 +1212,9 @@ fn ok_classes(c: &Call, last: &Last) -> Vec<&'static str> {
         let (pre, post) = (accs("pre"), accs("post"));
         for (t, (a, b)) in pre.iter().zip(&post).enumerate() {
             let i = init.get(t).cloned().unwrap_or_default();
+            if t >= 2 && a.2.len() as u64 == i.data.len() as u64 + GROWTH {
+                out.push("ok-after-growth");
+            }
             if t >= 2 {
                 if a.0 != i.lamports || a.0 != b.0 {
                     out.push("ok-lamports");
@@ -1116,6 +1265,42 @@ fn ok_classes(c: &Call, last: &Last) -> Vec<&'static str> {
     out
 }
 
+/// Did the program store into an account's growth reserve, past the length
+/// the last callee left, after the call?
+fn reserve_store_after(c: &Call, last: &Last) -> bool {
+    let Some(r) = last.records.last() else {
+        return false;
+    };
+    if !has_input(&c.env.cpi) {
+        return false;
+    }
+    let post: Vec<u64> = r["post"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|a| a["data"].as_str().map_or(0, |d| d.len() as u64 / 2))
+        .collect();
+    let metas = serialized(c.env).1;
+    let caller = &c.env.tx.current.accounts;
+    c.trace.iter().skip(1).any(|e| {
+        let pc = e[11] as usize;
+        let Some(b) = c.text.get(8 * pc..8 * pc + 8) else {
+            return false;
+        };
+        if !matches!(b[0] & 7, 2 | 3) {
+            return false;
+        }
+        let dst = (b[1] & 0xf) as usize;
+        let off = i16::from_le_bytes([b[2], b[3]]) as i64 as u64;
+        let addr = e[dst].wrapping_add(off);
+        metas.iter().zip(caller).any(|(m, (t, _, _))| {
+            let len = post.get(*t as usize).copied().unwrap_or(0);
+            addr >= m.vm_data_addr + len
+                && addr < m.vm_data_addr + m.original_data_len as u64 + GROWTH
+        })
+    })
+}
+
 fn classify(c: &Call, _st: &mut RunState) -> Vec<&'static str> {
     let last = LAST.with(|l| l.borrow().clone());
     if c.ok() {
@@ -1154,13 +1339,11 @@ pub fn note_logs(logs: &[Vec<u8>]) {
 
 /// The stack region of a CPI case (structures are bump-allocated in it).
 const STACK_LEN: u64 = 0x10000;
-/// Headers: account `j` of the caller at `HDR + j * SLOT`.
-pub const HDR: u64 = MM_INPUT_START + 0x10_0000;
-pub const SLOT: u64 = 0x1_0000;
-/// The header: key, owner, lamports, padding, length; the data region follows.
-const HDR_LEN: u64 = 96;
-/// A read-only region for structures that must not be writable.
+/// A read-only region for structures that must not be writable (above the
+/// serialized input).
 const RO: u64 = MM_INPUT_START + 0x8_0000;
+/// A writable region in the input area (for account infos there).
+const IN_INPUT: u64 = MM_INPUT_START + 0x9_0000;
 
 /// A CPI scenario: transaction, caller instruction, the call, the callee.
 #[derive(Clone)]
@@ -1187,10 +1370,15 @@ struct Scn {
     stack: Vec<u16>,
     /// Top-level instructions before the current one.
     before: usize,
-    /// Split each header so that the serialized length is read-only.
-    ro_len: bool,
-    /// A region right after this caller account's data region.
+    /// A region in this caller account's growth reserve, 64 bytes after its
+    /// data.
     collide: Option<usize>,
+    /// The callee may be the caller program itself.
+    self_callee: bool,
+    /// The program stores into this caller account's reserve before the call
+    /// (the access-violation handler grows it), or (`store_after`) after it.
+    grow_before: Option<usize>,
+    store_after: Option<usize>,
 }
 
 /// Where the built structures are.
@@ -1206,8 +1394,8 @@ struct Built {
     signers: u64,
     seeds: Vec<u64>,
     seed_bytes: Vec<Vec<u64>>,
-    /// Per caller position: header address.
-    hdr: Vec<u64>,
+    /// Per caller position: the serialized metadata.
+    meta: Vec<Meta>,
     args: [u64; 5],
 }
 
@@ -1246,6 +1434,7 @@ fn base(rng: &mut Rng, abi: Abi, program_id: [u8; 32]) -> Scn {
                 data: b"callee".to_vec(),
                 executable: true,
                 builtin: true,
+                shared: false,
             },
         ),
         (
@@ -1306,8 +1495,10 @@ fn base(rng: &mut Rng, abi: Abi, program_id: [u8; 32]) -> Scn {
         len: vec![None; 4],
         stack: Vec::new(),
         before: 0,
-        ro_len: false,
         collide: None,
+        self_callee: false,
+        grow_before: None,
+        store_after: None,
     }
 }
 
@@ -1361,71 +1552,46 @@ fn build(s: &mut SweepCtx, scn: &Scn) -> Built {
         })
         .collect();
     env.tx.before = (0..scn.before).map(|_| Ix::default()).collect();
-    // headers and data regions, per caller position (repeats share)
-    let program_id = s.env.program_id;
-    let mut metas = Vec::new();
-    let mut data = Vec::new();
-    for (j, &(t, _, _)) in scn.caller.iter().enumerate() {
-        if let Some(first) = scn.caller[..j].iter().position(|c| c.0 == t) {
-            b.hdr.push(b.hdr[first]);
-            metas.push(metas[first]);
+    s.env.cpi.self_callee = scn.self_callee;
+    s.env.cpi.pre.clear();
+    s.env.cpi.meta_edits.clear();
+    s.env.cpi.meta_len = None;
+    // the serialized input: where the runtime puts each caller account
+    let (_, metas) = serialized(&s.env);
+    for (j, m) in metas.iter().enumerate() {
+        b.meta.push(Meta {
+            key: m.vm_key_addr,
+            owner: m.vm_owner_addr,
+            lamports: m.vm_lamports_addr,
+            data: m.vm_data_addr,
+            len: m.original_data_len as u64,
+        });
+        let first = scn.caller[..j].iter().all(|c| c.0 != scn.caller[j].0);
+        if !first {
             continue;
         }
-        let h = HDR + j as u64 * SLOT;
-        b.hdr.push(h);
-        let (key, acct) = if t >= 2 {
-            scn.tx[t as usize - 2].clone()
-        } else {
-            (if t == 1 { program_id } else { [0; 32] }, Acct::default())
-        };
-        let mut hb = Vec::new();
-        hb.extend(key);
-        hb.extend(scn.owner[j].unwrap_or(acct.owner));
-        hb.extend(scn.lamports[j].unwrap_or(acct.lamports).to_le_bytes());
-        hb.extend([0u8; 16]);
-        hb.extend((acct.data.len() as u64).to_le_bytes());
-        if scn.ro_len {
-            s.regions.push(RegionSpec {
-                vaddr: h,
-                len: 72,
-                writable: true,
-                data: hb[..72].to_vec(),
-            });
-            s.regions.push(RegionSpec {
-                vaddr: h + 72,
-                len: HDR_LEN - 72,
-                writable: false,
-                data: hb[72..].to_vec(),
-            });
-        } else {
-            s.regions.push(RegionSpec {
-                vaddr: h,
-                len: HDR_LEN,
-                writable: true,
-                data: hb,
-            });
+        // the caller's own changes to its header fields
+        if let Some(v) = scn.lamports[j] {
+            s.env.cpi.pre.push((
+                m.vm_lamports_addr,
+                crate::env::Hex(v.to_le_bytes().to_vec()),
+            ));
+        }
+        if let Some(o) = scn.owner[j] {
+            s.env
+                .cpi
+                .pre
+                .push((m.vm_owner_addr, crate::env::Hex(o.to_vec())));
         }
         if scn.collide == Some(j) {
             s.regions.push(RegionSpec {
-                vaddr: h + HDR_LEN + acct.data.len() as u64 + 64,
+                vaddr: m.vm_data_addr + m.original_data_len as u64 + 64,
                 len: 16,
                 writable: true,
                 data: vec![0x5a; 16],
             });
         }
-        if t >= 2 {
-            data.push((h + HDR_LEN, t));
-        }
-        metas.push(Meta {
-            key: h,
-            owner: h + 32,
-            lamports: h + 64,
-            data: h + HDR_LEN,
-            len: acct.data.len() as u64,
-        });
     }
-    s.env.cpi.meta = metas;
-    s.env.cpi.data = data;
     // the instruction
     b.data = bump.alloc(scn.data.len() as u64);
     s.put(b.data, &scn.data);
@@ -1501,14 +1667,18 @@ fn build(s: &mut SweepCtx, scn: &Scn) -> Built {
     let size = scn.abi.info_size();
     b.infos = bump.alloc(size * scn.infos.len() as u64);
     for (k, &j) in scn.infos.iter().enumerate() {
-        let h = b.hdr[j];
+        let m = b.meta[j];
         let (t, sg, w) = scn.caller[j];
         let dlen = if t >= 2 {
             scn.tx[t as usize - 2].1.data.len() as u64
         } else {
             0
         };
-        let len = scn.len[j].unwrap_or(dlen);
+        let len = scn.len[j].unwrap_or(if scn.grow_before == Some(j) {
+            dlen + GROWTH
+        } else {
+            dlen
+        });
         let a = b.infos + size * k as u64;
         let mut info = Vec::new();
         match scn.abi {
@@ -1516,23 +1686,23 @@ fn build(s: &mut SweepCtx, scn: &Scn) -> Built {
                 let lrc = bump.alloc(32);
                 let drc = bump.alloc(40);
                 let mut l = Vec::new();
-                for v in [1u64, 1, 0, h + 64] {
+                for v in [1u64, 1, 0, m.lamports] {
                     l.extend(v.to_le_bytes());
                 }
                 s.put(lrc, &l);
                 let mut d = Vec::new();
-                for v in [1u64, 1, 0, h + HDR_LEN, len] {
+                for v in [1u64, 1, 0, m.data, len] {
                     d.extend(v.to_le_bytes());
                 }
                 s.put(drc, &d);
                 b.rcs.push((lrc, drc));
-                for v in [h, lrc, drc, h + 32, 0] {
+                for v in [m.key, lrc, drc, m.owner, 0] {
                     info.extend(v.to_le_bytes());
                 }
                 info.extend([sg as u8, w as u8, 0, 0, 0, 0, 0, 0]);
             }
             Abi::C => {
-                for v in [h, h + 64, len, h + HDR_LEN, h + 32, 0] {
+                for v in [m.key, m.lamports, len, m.data, m.owner, 0] {
                     info.extend(v.to_le_bytes());
                 }
                 info.extend([sg as u8, w as u8, 0, 0, 0, 0, 0, 0]);
@@ -1626,6 +1796,18 @@ fn perturb(rng: &mut Rng, scn: &mut Scn) {
         } else {
             l + rng.below(3000)
         });
+    }
+    // A (transaction index 3): shared, grown by the handler before the call,
+    // or stored into past its length after it
+    let a = scn.caller.iter().position(|c| c.0 == 3);
+    if rng.chance(1, 5) {
+        scn.tx[1].1.shared = true;
+    }
+    if rng.chance(1, 5) {
+        scn.grow_before = a;
+    }
+    if rng.chance(1, 5) {
+        scn.store_after = a;
     }
     if rng.chance(1, 6) {
         let k = rng.below(scn.metas.len() as u64) as usize;
@@ -1748,9 +1930,40 @@ fn scenario(s: &mut SweepCtx, h: u32, class: &str, extra: bool) -> Result<(), St
             1,
             scn.tx[2].1.data.len() as u64 + 10_241 + rng.below(100),
         )),
-        "serialized-len-read-only" => {
-            scn.ro_len = true;
-            scn.script.push(Op::Resize(1, 4));
+        "serialized-len-read-only" => scn.script.push(Op::Resize(1, 4)),
+        "ok-shared" => {
+            // A's buffer is shared; the caller shrinks it (which unshares it)
+            scn.tx[1].1.shared = true;
+            scn.tx[2].1.shared = rng.chance(1, 2);
+            scn.len[1] = Some(rng.below(scn.tx[1].1.data.len() as u64));
+        }
+        "ok-after-growth" => {
+            // a store into A's reserve grows A (the handler) before the call
+            scn.grow_before = Some(1);
+            scn.tx[1].1.shared = rng.chance(1, 2);
+        }
+        "ok-self-cpi" | "reserve-store-after-cpi" => {
+            // the program invokes itself, which resizes A
+            scn.self_callee = true;
+            scn.caller.insert(0, (1, false, false));
+            scn.lamports.insert(0, None);
+            scn.owner.insert(0, None);
+            scn.len.insert(0, None);
+            scn.infos = scn.infos.iter().map(|j| j + 1).collect();
+            scn.program = pid;
+            let l = scn.tx[1].1.data.len() as u64;
+            let n = if rng.chance(1, 2) {
+                l + 1 + rng.below(2000)
+            } else {
+                rng.below(l)
+            };
+            scn.script = vec![Op::Resize(0, n)];
+            if rng.chance(1, 2) {
+                scn.script.insert(0, Op::Consume(1 + rng.below(20)));
+            }
+            if class == "reserve-store-after-cpi" {
+                scn.store_after = Some(2);
+            }
         }
         "region-collision" => {
             scn.collide = Some(2);
@@ -1828,7 +2041,7 @@ fn scenario(s: &mut SweepCtx, h: u32, class: &str, extra: bool) -> Result<(), St
         "infos-oob" => b.args[1] = UNMAPPED,
         "infos-in-input" => {
             let bytes = s.mem().bytes(b.infos, size * 3).unwrap();
-            let a = HDR + 4 * SLOT;
+            let a = IN_INPUT;
             s.regions.push(RegionSpec {
                 vaddr: a,
                 len: size * 3,
@@ -1847,29 +2060,30 @@ fn scenario(s: &mut SweepCtx, h: u32, class: &str, extra: bool) -> Result<(), St
         }
         "owner-ptr" => s.put(
             info1 + if abi == Abi::Rust { 24 } else { 32 },
-            &(b.hdr[2] + 33).to_le_bytes(),
+            &(b.meta[2].owner + 1).to_le_bytes(),
         ),
         "lamports-ptr" => {
             let a = match abi {
                 Abi::Rust => b.rcs[1].0 + 24,
                 Abi::C => info1 + 8,
             };
-            s.put(a, &(b.hdr[2] + 56).to_le_bytes())
+            s.put(a, &(b.meta[2].lamports - 8).to_le_bytes())
         }
         "data-ptr" => {
             let a = match abi {
                 Abi::Rust => b.rcs[1].1 + 24,
                 Abi::C => info1 + 24,
             };
-            s.put(a, &(b.hdr[2] + HDR_LEN + 8).to_le_bytes())
+            s.put(a, &(b.meta[2].data + 8).to_le_bytes())
         }
         "lamports-unmapped" | "lamports-unaligned" | "owner-read-only" => {
             let v = match class {
                 "lamports-unmapped" => UNMAPPED,
-                "lamports-unaligned" => b.hdr[2] + 65,
+                "lamports-unaligned" => b.meta[2].lamports + 1,
                 _ => RO,
             };
-            let m = &mut s.env.cpi.meta[2];
+            // metadata the real serializer cannot produce
+            let mut m = b.meta[2];
             if class == "owner-read-only" {
                 m.owner = v;
                 let a = info1 + if abi == Abi::Rust { 24 } else { 32 };
@@ -1882,6 +2096,19 @@ fn scenario(s: &mut SweepCtx, h: u32, class: &str, extra: bool) -> Result<(), St
                 };
                 s.put(a, &v.to_le_bytes());
             }
+            s.env.cpi.meta_edits.push((2, m));
+        }
+        "serialized-len-read-only" => {
+            // B's data address in the metadata is 8 bytes into the rodata, so
+            // that its serialized length (8 bytes before) is read-only
+            let mut m = b.meta[2];
+            m.data = 8;
+            s.env.cpi.meta_edits.push((2, m));
+            let a = match abi {
+                Abi::Rust => b.rcs[1].1 + 24,
+                Abi::C => info1 + 24,
+            };
+            s.put(a, &8u64.to_le_bytes());
         }
         "len-read-only" => {
             // in the rodata (read-only, below the input region)
@@ -1909,14 +2136,20 @@ fn scenario(s: &mut SweepCtx, h: u32, class: &str, extra: bool) -> Result<(), St
             };
             s.put(a, &v.to_le_bytes());
         }
-        "missing-metadata" => s.env.cpi.meta.truncate(2),
+        "missing-metadata" => s.env.cpi.meta_len = Some(2),
         "lamports-rc-oob" => s.put(info1 + 8, &UNMAPPED.to_le_bytes()),
         "data-rc-oob" => s.put(info1 + 16, &UNMAPPED.to_le_bytes()),
-        "lamports-rc-in-input" => s.put(info1 + 8, &(b.hdr[2] + 8).to_le_bytes()),
-        "data-rc-in-input" => s.put(info1 + 16, &(b.hdr[2] + 8).to_le_bytes()),
+        "lamports-rc-in-input" => s.put(info1 + 8, &(b.meta[2].key + 8).to_le_bytes()),
+        "data-rc-in-input" => s.put(info1 + 16, &(b.meta[2].key + 8).to_le_bytes()),
         _ => {}
     }
     // the program
+    if let Some(j) = scn.grow_before {
+        let m = b.meta[j];
+        let off = rng_below(s.rng, GROWTH - 8);
+        let v = s.rng.next();
+        s.store64(m.data + m.len + off, v);
+    }
     if two {
         for (k, v) in b.args.iter().enumerate() {
             s.asm.lddw(1 + k as u8, *v);
@@ -1927,7 +2160,28 @@ fn scenario(s: &mut SweepCtx, h: u32, class: &str, extra: bool) -> Result<(), St
         }
     }
     let ch = s.charges(h, b.args);
+    if let Some(j) = scn.store_after {
+        // after the call, a store into the account's reserve (past its new
+        // length): the handler grows it to the whole reserve
+        for (k, v) in b.args.iter().enumerate() {
+            s.asm.lddw(1 + k as u8, *v);
+        }
+        let before = s.steps();
+        s.asm.syscall(h);
+        let m = b.meta[j];
+        let off = m.len + 2000 + s.rng.below(GROWTH - 2008);
+        let v = s.rng.next();
+        s.asm.lddw(9, m.data + off);
+        s.asm.lddw(0, v);
+        s.asm.i(crate::generate::ins(0x7b, 9, 0, 0, 0));
+        s.asm.exit();
+        return s.set_budget(before, class, ch);
+    }
     s.call(h, b.args, class, ch)
+}
+
+fn rng_below(rng: &mut Rng, n: u64) -> u64 {
+    rng.below(n)
 }
 
 /// The total charges of a call on the initial memory (for a call before the
@@ -2030,13 +2284,17 @@ mod tests {
 
     use crate::{coverage, difftest, vm};
 
-    /// `CPI_DEBUG=<sweep index> cargo test --release -- --ignored debug_sweep_case
+    /// `CPI_DEBUG='<syscall> <class>' cargo test --release -- --ignored debug_sweep_case
     /// --nocapture`: run one sweep case and print both outcomes.
     #[test]
     #[ignore]
     fn debug_sweep_case() {
-        let k: u64 = std::env::var("CPI_DEBUG").unwrap().parse().unwrap();
+        let want = std::env::var("CPI_DEBUG").unwrap();
         let loaders = vm::loaders();
+        let k = coverage::targets()
+            .iter()
+            .position(|(r, c)| format!("{r} {c}") == want)
+            .expect("CPI_DEBUG=<syscall> <class>") as u64;
         let case = coverage::sweep(1, k, &loaders).unwrap();
         println!("{}", case.note);
         let prog = difftest::case_prog(&case, &loaders).unwrap();

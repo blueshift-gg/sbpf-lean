@@ -3,10 +3,10 @@ import Sbpf.Env.Runtime
 /-!
 # Environment of cross-program invocation (group D)
 
-What `sol_invoke_signed_c` / `sol_invoke_signed_rust` read besides registers and memory:
-the transaction's accounts, the current (caller) instruction's accounts, the serialized
-account metadata the input serializer left in the memory context, the instruction stack
-and trace counters, and the **callee oracle**.
+What `sol_invoke_signed_c` / `sol_invoke_signed_rust` read besides registers, memory and
+group E's input environment (`InputEnv.metas`, the serialized account metadata): the
+transaction's accounts, the current (caller) instruction's accounts, the instruction
+stack and trace counters, and the **callee oracle**.
 
 The callee is not modelled: `process_executable_chain` (rt/invoke_context.rs:634-762) of
 the `k`-th instruction the program invokes is `callees[k]`, what the real callee observed
@@ -35,17 +35,6 @@ structure CpiIxAccount where
   signer : Bool
   writable : Bool
   deriving Inhabited, DecidableEq, Repr
-
-/-- `SerializedAccountMetadata` (rt/memory_context.rs:121-131) of one caller instruction
-account, as the input serializer recorded it: the VM addresses of the serialized key,
-owner, lamports and data, and the data length at the start of the instruction. -/
-structure CpiMeta where
-  keyAddr : BitVec 64
-  ownerAddr : BitVec 64
-  lamportsAddr : BitVec 64
-  dataAddr : BitVec 64
-  origLen : Nat
-  deriving Inhabited, Repr
 
 /-- What the real callee of one invocation observed and did (the oracle). -/
 structure CalleeRun where
@@ -77,12 +66,6 @@ structure CpiEnv where
   accounts : List CpiAccount := []
   /-- The caller (current) instruction's accounts. -/
   caller : List CpiIxAccount := []
-  /-- `accounts_metadata` of the caller's memory context, by index in the caller
-  instruction. -/
-  metas : List CpiMeta := []
-  /-- The account data regions (`create_memory_region_of_account`): region start and
-  transaction index of the account whose data buffer it maps. -/
-  bindings : List (BitVec 64 × Nat) := []
   /-- The program ids of the instruction stack, outermost first (the caller last). -/
   stack : List Bytes := []
   /-- `number_of_called_instructions_in_trace()` before the program runs. -/
@@ -101,8 +84,6 @@ structure CpiEnv where
 structure CpiState where
   /-- The transaction accounts once a CPI changed them (`none`: `CpiEnv.accounts`). -/
   accounts : Option (List CpiAccount) := none
-  /-- The data region bindings once a CPI changed them (`none`: `CpiEnv.bindings`). -/
-  bindings : Option (List (BitVec 64 × Nat)) := none
   /-- Callee invocations so far (the next oracle entry). -/
   calls : Nat := 0
   /-- Instructions pushed by CPIs so far (they count against the trace capacity). -/

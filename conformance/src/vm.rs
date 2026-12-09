@@ -418,6 +418,15 @@ pub fn serialize_input(data: &[u8]) -> (Vec<RegionSpec>, u64) {
     (specs, offset as u64)
 }
 
+/// Run `f` on the `InvokeContext` of `env` (`with_env!`).
+pub fn with_ctx<R>(env: &Env, f: impl FnOnce(&mut Ctx2) -> R) -> R {
+    with_env!(invoke_context, log_collector, _cache, env, vec![]);
+    let r = f(&mut invoke_context);
+    drop(invoke_context);
+    drop(log_collector);
+    r
+}
+
 /// What the model is told about `env` (`env` of `sbpf-run`'s input,
 /// Sbpf/Main.lean, Sbpf/Run/Runtime.lean): what the runtime made of it.
 pub fn model_env(env: &Env) -> Value {
@@ -467,6 +476,7 @@ pub fn model_env(env: &Env) -> Value {
         "hash": crate::syscalls::hash::model_env(&env.hash),
         "curve": crate::syscalls::curve::model_env(&env.curve),
         "cpi": crate::syscalls::cpi::model_env(&invoke_context, &env.cpi),
+        "input": crate::syscalls::cpi::input_env(&invoke_context, &env.cpi),
     });
     drop(log_collector);
     out
@@ -516,8 +526,8 @@ pub fn run_env(
                 MemoryRegion::new(s as *const [u8], r.vaddr)
             });
         }
-        // The account data regions of a CPI case map the accounts' buffers.
-        crate::syscalls::cpi::data_regions(&mut invoke_context, &env.cpi, &mut mrs);
+        // A CPI case's serialized input (`serialize_parameters`).
+        crate::syscalls::cpi::input_regions(&mut invoke_context, &env.cpi, &mut mrs);
         let handler = invoke_context
             .transaction_context
             .access_violation_handler(true, true);
