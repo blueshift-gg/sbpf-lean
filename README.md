@@ -19,7 +19,9 @@ Lean core and Std only (no Mathlib); the toolchain is pinned in `lean-toolchain`
 | `Sbpf/Isa.lean`, `Decode.lean`, `Chunks.lean` | instruction set, decoder, the v3 `RequisiteVerifier`, an assembler |
 | `Sbpf/Constants.lean` | every VM and runtime constant (memory map, stack, heap, CU limits, account and resize limits, CPI depth and sizes, syscall costs), each with its source |
 | `Sbpf/State.lean`, `Env.lean`, `Env/`, `Memory.lean`, `Semantics.lean` | machine state (with the runtime environment, the log and the syscalls' state), memory regions and address translation, `step` / `run` |
-| `Sbpf/Syscalls.lean`, `Syscalls/` | the 42 registered syscalls: registry, syscall monad and translation helpers (`Basic.lean`), one file per group (`Mem`, `Log`, `Runtime`, `Sysvar` modelled; `Hash`, `Pda`, `Curve`, `Cpi` not yet: they fault `unmodelled`), and the dispatch |
+| `Sbpf/Syscalls.lean`, `Syscalls/` | all 42 registered syscalls, each exact in cost (staged charges included), translation order, faults, writes, `r0` and log: registry, syscall monad and translation helpers (`Basic.lean`), and one file per group: `Mem`, `Log`, `Runtime`, `Sysvar`, `Hash` (SHA-256, Keccak-256, BLAKE3, SHA-512), `Pda`, `Curve` (secp256k1, curve25519, bn254 incl. the pairing, BLS12-381, big_mod_exp, Poseidon, all computed in Lean) and `Cpi` (the caller side exactly; the callee is a recorded run of the real callee) |
+| `Sbpf/Input.lean` | the program input: `serialize_parameters` (byte layout, account data regions, the growth reserve and the access-violation handler, the instructions sysvar), `deserialize_parameters`, and `initState`, the entrypoint state program-level proofs start from |
+| `Sbpf/Elf.lean` | the v3 ELF loader and `RequisiteVerifier` with their exact error kinds, and `loadElf` / `initState` from ELF bytes |
 | `Sbpf/Abi.lean`, `Triple.lean` | the calling convention, specs (`Spec`: `pre`, `post`, `writes`, `cuBound`) and the triple `Satisfies p entry spec`; `Verified` adds the non-vacuity side conditions |
 | `Sbpf/Cfg.lean`, `Symbolic.lean`, `Vcgen.lean`, `VcgenTac.lean` | text views, the control-flow graph, a verified VC generator (`vcgen_sound`, `vcgen_verified`) with loop invariants, variants and call summaries (`Annot`), and the `vcgen_tac` tactic that discharges its obligations |
 | `Sbpf/VcSplit.lean` | the same obligations as separate theorems (`EntryVC`, `CutVC`, `vcgen_sound_split`, `vc_run`), to bound the memory of large proofs |
@@ -56,7 +58,7 @@ runtime environment (`conformance/src/env.rs`: sysvars, epoch stakes, log limit,
 instruction trace) that configures the real `InvokeContext`. See the module doc
 of `conformance/src/difftest.rs`.
 
-A run has four parts:
+A run has six parts:
 
 - the constants check: every constant of `Sbpf/Constants.lean` against the value
   the real crates give (`conformance/src/constants.rs`; note §1.4). When the VM
@@ -74,6 +76,14 @@ A run has four parts:
   syscall, edge class) pair) and then N random programs. The run fails unless
   the agreeing cases cover every pair of the target (`conformance/src/coverage.rs`,
   and per syscall group `conformance/src/syscalls/`).
+- the ELF loader phase: generated and mutated ELFs through the Lean loader and
+  verifier and through `Executable::load` + `RequisiteVerifier` (`conformance/src/elf_load.rs`),
+  gated on every outcome kind; `--elf FILE` compares real `.so` files;
+- the program-input phase: serialization, stores through the access-violation
+  handler, memory syscalls into account data and deserialization against the
+  runtime (`conformance/src/input.rs`), gated on every class.
+
+`make difftest-seeds` reruns the directed cases under further seeds.
 
 ```sh
 lake build sbpf-run
