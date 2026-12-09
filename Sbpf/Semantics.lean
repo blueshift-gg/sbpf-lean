@@ -147,14 +147,8 @@ def exec (p : Program) (s : State) (i : Insn) : Step :=
     stepWith do
       let v ← load s (s.reg i.src + i.offSx) (memWidth opc)
       pure (s.setReg dst v)
-  | .st =>
-    stepWith do
-      let m ← store s (s.reg i.dst + i.offSx) (memWidth opc) i.immSx
-      pure { s with mem := m }
-  | .stx =>
-    stepWith do
-      let m ← store s (s.reg i.dst + i.offSx) (memWidth opc) (s.reg i.src)
-      pure { s with mem := m }
+  | .st => stepWith (storeH s (s.reg i.dst + i.offSx) (memWidth opc) i.immSx)
+  | .stx => stepWith (storeH s (s.reg i.dst + i.offSx) (memWidth opc) (s.reg i.src))
   | .alu32 =>
     if op = 0xd then s.setReg dst (endian (opc &&& 0x08 != 0) i.imm.toInt (s.reg i.dst)) |>.advance
     else match alu32 op (s.reg i.dst) (operand s i) with

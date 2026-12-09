@@ -5,6 +5,7 @@ import Sbpf.State
 import Sbpf.Memory
 import Sbpf.Syscalls
 import Sbpf.Semantics
+import Sbpf.Input
 import Sbpf.Abi
 import Sbpf.Triple
 import Sbpf.Cfg

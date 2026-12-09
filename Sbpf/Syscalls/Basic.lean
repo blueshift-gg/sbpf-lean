@@ -287,8 +287,8 @@ failure is a `SyscallError`. On top of it:
   Otherwise the byte length `count * size` (saturating) above `isize::MAX` fails
   (`InvalidLength`), then as `translateType` with that length.
 * `translateMut refs` (`translate_mut!`): first *touch* every reference for store, in
-  order (`map_with_access_violation_handler`, which for regions without an account
-  payload is `map`; an empty slice is not touched), then translate each one for store
+  order (`map_with_access_violation_handler`, `touchAccess`: `map`, then for an account
+  data region the handler that may grow it; an empty slice is not touched), then translate each one for store
   with the alignment check, in order, then fail (`CopyOverlapping`) if two of the host
   ranges overlap (`is_nonoverlapping`, sys/mem_ops.rs:13-24). Distinct regions are
   distinct host buffers and an empty slice is a dangling pointer of length 0, so two
@@ -339,10 +339,21 @@ def MutRef.type (addr : BitVec 64) (size align : Nat) : MutRef :=
 def MutRef.slc (addr : BitVec 64) (count size align : Nat) : MutRef :=
   { addr, count, size, align, slice := true }
 
+/-- `map_with_access_violation_handler(Store, addr, n)`: `map`, and if that fails the
+access-violation handler (`Sbpf.accountGrow`), which may grow an account's data region
+so that the access fits (note §4.5.4). -/
+def touchAccess (addr : BitVec 64) (n : Nat) : SysM Unit := fun s =>
+  match translate s.regions true addr n with
+  | .ok _ => .ok ((), s)
+  | .error _ =>
+    match accountGrow s addr n with
+    | some s' => if (translate s'.regions true addr n).toBool then .ok ((), s') else .error (.fail s)
+    | none => .error (.fail s)
+
 /-- `touch_type_mut` / `touch_slice_mut` (sys/lib.rs:631-656). -/
 def MutRef.touch (m : MutRef) : SysM Unit :=
   if m.slice && m.count == 0 then pure ()
-  else do let _ ← mapAccess true m.addr (satMul m.count m.size); pure ()
+  else touchAccess m.addr (satMul m.count m.size)
 
 /-- The translation of one reference: its region and VM range, `none` for an empty
 slice. -/
