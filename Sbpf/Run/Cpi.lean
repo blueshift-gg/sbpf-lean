@@ -57,8 +57,8 @@ def parseEnv (j : Json) : Except String CpiEnv := do
            caller := ← (← arrD j "caller").toList.mapM parseIxAccount,
            stack := ← parseKeys j "stack",
            traceCalled := ← natD j "trace_called" 1,
-           traceCapacity := ← natD j "trace_capacity" 64,
-           stackCapacity := ← natD j "stack_capacity" 9,
+           traceCapacity := ← natD j "trace_capacity" maxInstructionTraceLength,
+           stackCapacity := ← natD j "stack_capacity" maxInstructionStackDepth,
            precompiles := ← parseKeys j "precompiles",
            callees := ← (← arrD j "callees").toList.mapM parseCallee }
 

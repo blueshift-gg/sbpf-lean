@@ -1,3 +1,4 @@
+import Sbpf.Constants
 import Sbpf.Env.Runtime
 
 /-!
@@ -70,10 +71,11 @@ structure CpiEnv where
   stack : List Bytes := []
   /-- `number_of_called_instructions_in_trace()` before the program runs. -/
   traceCalled : Nat := 1
-  /-- `instruction_trace_capacity` (64) and `instruction_stack_capacity` (9 with
+  /-- `instruction_trace_capacity` (`maxInstructionTraceLength`) and
+  `instruction_stack_capacity` (`maxInstructionStackDepth`, with
   `raise_cpi_nesting_limit_to_8`). -/
-  traceCapacity : Nat := 64
-  stackCapacity : Nat := 9
+  traceCapacity : Nat := maxInstructionTraceLength
+  stackCapacity : Nat := maxInstructionStackDepth
   /-- The program ids `InvokeContextCallback::is_precompile` accepts. -/
   precompiles : List Bytes := []
   /-- The oracle: one entry per callee invocation, in order. -/

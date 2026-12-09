@@ -556,7 +556,8 @@ theorem accOk_v3Regions (len : Nat) (st : Bool) (a : BitVec 64) (n : Nat) :
       (0x300000000 ≤ a.toNat ∧ a.toNat < 0x400000000 ∧ a.toNat - 0x300000000 + n ≤ 0x8000) ∨
       (0x400000000 ≤ a.toNat ∧ a.toNat - 0x400000000 + n ≤ len) := by
   unfold AccOk translate findRegion v3Regions
-  simp only [List.foldl, mmStackStart, mmHeapStart, mmInputStart, maxCallDepth, stackFrameSize]
+  simp only [List.foldl, mmStackStart, mmHeapStart, mmInputStart, maxCallDepth, stackFrameSize,
+    defaultHeapSize]
   by_cases h2 : 0x200000000 ≤ a.toNat <;> by_cases h3 : 0x300000000 ≤ a.toNat <;>
     by_cases h4 : 0x400000000 ≤ a.toNat <;>
     simp [BitVec.le_def, h2, h3, h4] <;> (try split) <;> simp <;> omega

@@ -48,8 +48,6 @@ def ptLoad : Nat := 1
 def pfX : Nat := 1
 def pfR : Nat := 4
 def emBpf : Nat := 247
-/-- `ebpf::MM_REGION_SIZE`. -/
-def mmRegionSize : Nat := 2 ^ 32
 def u64Max : Nat := 2 ^ 64 - 1
 
 /-- `u64::saturating_add`. -/
@@ -224,12 +222,13 @@ def parseStrict (b : ByteArray) : Except LoadError Loaded := do
 
 /-- `Executable::load` (sbpf/elf.rs:470-485): the version from `e_flags`
 (`get_sbpf_version`, sbpf/elf.rs:1279-1295: `OutOfBounds` below 52 bytes), the
-runtime's `enabled_sbpf_versions = V0..=V3`, then the strict parser for v3. -/
+runtime's `enabled_sbpf_versions = V0..=V3` (`maxSbpfVersion`), then the strict parser
+for v3. -/
 def load (b : ByteArray) : Except LoadError Loaded := do
   if b.size < 52 then throw .valueOutOfBounds
   let flags := rd32 b 48
-  if flags > 3 then throw .unsupportedSBPFVersion
-  if flags < 3 then throw (.lenient flags)
+  if flags > maxSbpfVersion then throw .unsupportedSBPFVersion
+  if flags < maxSbpfVersion then throw (.lenient flags)
   parseStrict b
 
 /-! ## The verifier with its error kinds -/
@@ -407,7 +406,7 @@ def loadElf (b : ByteArray) : Except LoadError (Program × Rodata × Nat) := do
 /-- The stack region: `stack_frame_size · max_call_depth` bytes at `MM_STACK_START`,
 writable, no gaps in v3 (rt/vm.rs:86-101, sbpf/vm.rs:149-151). -/
 def stackRegion : Region :=
-  { start := mmStackStart, len := stackFrameSize * maxCallDepth, writable := true }
+  { start := mmStackStart, len := stackSize, writable := true }
 
 /-- The heap region: `heap_size` bytes at `MM_HEAP_START` (rt/vm.rs:102). -/
 def heapRegion (heapSize : Nat) : Region :=

@@ -12,7 +12,8 @@ lean:
 	@lake build && scripts/lean-check.sh
 
 # Differential test of the model (sbpf-run) against solana-sbpf 0.23.0: the
-# regression cases, the coverage sweep and DIFFTEST_CASES generated cases,
+# constants of Sbpf/Constants.lean against the crates' (conformance/src/constants.rs),
+# the regression cases, the coverage sweep and DIFFTEST_CASES generated cases,
 # failing if any (opcode, edge class) pair of conformance/src/coverage.rs is
 # left uncovered. On x86_64 the JIT is compared too.
 DIFFTEST_CASES ?= 10000
@@ -39,8 +40,10 @@ difftest-seeds:
 			|| { grep -E "did not|MISSING|missing|ERROR|MISMATCH" target/difftest-seed.log; exit 1; }; \
 	done; echo "difftest-seeds: OK"
 
-# The conformance crate's unit tests (coverage targets, sweep, opcode sets).
+# The conformance crate's unit tests (coverage targets, sweep, opcode sets, and
+# the constants of Sbpf/Constants.lean against the crates', which needs sbpf-run).
 test:
+	@lake build sbpf-run
 	@cd conformance && cargo test --locked --release
 
 format:

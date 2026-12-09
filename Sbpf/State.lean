@@ -1,4 +1,5 @@
 import Sbpf.Decode
+import Sbpf.Constants
 import Sbpf.Env
 
 /-!
@@ -43,23 +44,8 @@ abbrev Reg := Fin 11
 /-- Byte-addressed memory. -/
 abbrev Mem := BitVec 64 → BitVec 8
 
-/-! ## Memory map constants (sbpf/ebpf.rs:38-51) -/
-
-def mmRodataStart : BitVec 64 := 0
-def mmBytecodeStart : BitVec 64 := 0x100000000
-def mmStackStart : BitVec 64 := 0x200000000
-def mmHeapStart : BitVec 64 := 0x300000000
-def mmInputStart : BitVec 64 := 0x400000000
-
-/-- `Config::stack_frame_size` (note §1.3). -/
-def stackFrameSize : Nat := 4096
-
-/-- `Config::max_call_depth` (note §1.3). -/
-def maxCallDepth : Nat := 64
-
-/-- The alignment of the host buffers behind the regions (`ebpf::HOST_ALIGN`,
-`AlignedMemory<16>`): every alignment a syscall checks divides it. -/
-def hostAlign : Nat := 16
+/-! The memory map (`mmStackStart`, …), `stackFrameSize`, `maxCallDepth`, `hostAlign`
+and the other VM and runtime constants are in `Sbpf/Constants.lean`. -/
 
 /-- One entry of the VM's region table: `[start, start + len)`, writable or not.
 Regions of one state must not overlap and must have distinct starts (the VM's

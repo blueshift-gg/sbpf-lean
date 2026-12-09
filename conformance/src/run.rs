@@ -1,5 +1,5 @@
-//! The generic difftest driver: the opcode-set check, the regression cases,
-//! and the generated phase (coverage sweep, random cases, coverage gate, and as
+//! The generic difftest driver: the constants check, the opcode-set check,
+//! the regression cases, and the generated phase (coverage sweep, random cases, coverage gate, and as
 //! many generated ELFs for the loader).
 //! `sbpf-difftest` is a thin CLI over it; a dependant that adds its own
 //! cases (solana-compiler-builtins' `xtask difftest --builtins`) calls
@@ -59,11 +59,12 @@ pub fn opcode_set(isa: &Path) -> bool {
     }
 }
 
-/// The opcode-set check, the regressions (if any) and the generated phase
-/// (if `cases > 0`) with its coverage gate. Prints a report; returns whether
-/// everything passed.
+/// The constants check (`crate::constants`), the opcode-set check, the
+/// regressions (if any) and the generated phase (if `cases > 0`) with its
+/// coverage gate. Prints a report; returns whether everything passed.
 pub fn generic(o: &Options) -> bool {
-    let mut ok = opcode_set(&o.isa);
+    let mut ok = crate::constants::report(&o.sbpf_run);
+    ok &= opcode_set(&o.isa);
     match crate::syscalls::registry_matches(&vm::loaders()) {
         Ok(n) => println!(
             "syscall registry: {n} syscalls, conformance/src/syscalls/mod.rs and the loader agree; modelled: {}",

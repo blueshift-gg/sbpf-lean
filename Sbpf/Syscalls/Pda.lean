@@ -46,11 +46,11 @@ def onCurve (bs : ByteArray) : Bool :=
   let check := v * (r * r % p) % p
   check == u || check == (p - u) % p
 
-/-- `Address::create_program_address(seeds, program_id)`: `none` for more than 16 seeds,
-a seed longer than 32 bytes (`MaxSeedLengthExceeded`), or a digest on the curve
+/-- `Address::create_program_address(seeds, program_id)`: `none` for more than
+`maxSeeds` (16) seeds, a seed longer than `maxSeedLen` (32) bytes (`MaxSeedLengthExceeded`), or a digest on the curve
 (`InvalidSeeds`). -/
 def createProgramAddress (seeds : List Bytes) (programId : Bytes) : Option Bytes :=
-  if seeds.length > 16 || seeds.any (·.length > 32) then none
+  if seeds.length > maxSeeds || seeds.any (·.length > maxSeedLen) then none
   else
     let h := sha256 (toByteArray (seeds.flatten ++ programId ++ strBytes "ProgramDerivedAddress"))
     if onCurve h then none else some (ofByteArray h)
@@ -58,13 +58,6 @@ def createProgramAddress (seeds : List Bytes) (programId : Bytes) : Option Bytes
 end Crypto
 
 /-! ## The syscalls -/
-
-/-- `create_program_address_units` (rt/execution_budget.rs:211). -/
-def createProgramAddressUnits : Nat := 1500
-/-- `MAX_SEEDS` (solana-address src/lib.rs:60). -/
-def maxSeeds : Nat := 16
-/-- `MAX_SEED_LEN` (solana-address src/lib.rs:58). -/
-def maxSeedLen : Nat := 32
 
 /-- Translate and read each seed: a seed longer than 32 bytes fails (`BadSeeds`) before
 its translation (a load, never translated when empty). -/

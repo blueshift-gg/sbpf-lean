@@ -1,3 +1,4 @@
+import Sbpf.Constants
 import Sbpf.Syscalls.Curve.Field
 
 /-!
@@ -15,11 +16,9 @@ The operation cost is computed by the syscall (sys/lib.rs:2286-2366), see `opCos
 
 namespace Sbpf.Crypto.BigModExp
 
-def maxBytes : Nat := 512
-def baseCost : Nat := 422
-def costDivisor : Nat := 189
-def minExponentLength : Nat := 75
-def modReductionComplexityFactor : Nat := 15
+/-! The limits and costs (`bigModExpMaxBytes`, `bigModExpBaseCost`,
+`bigModExpCostDivisor`, `bigModExpMinExponentLength`,
+`bigModExpModReductionComplexityFactor`) are in `Sbpf/Constants.lean`. -/
 
 /-- `validate_modulus`: odd and `> 1` (empty is invalid). -/
 def validModulus (m : Bytes) : Bool :=
@@ -29,7 +28,8 @@ def validModulus (m : Bytes) : Bool :=
 
 /-- `big_mod_exp(base, exponent, modulus)`. -/
 def bigModExp (base exponent modulus : Bytes) : Option Bytes :=
-  if base.length ≤ maxBytes && exponent.length ≤ maxBytes && modulus.length ≤ maxBytes &&
+  if base.length ≤ bigModExpMaxBytes && exponent.length ≤ bigModExpMaxBytes &&
+      modulus.length ≤ bigModExpMaxBytes &&
       validModulus modulus then
     some (leBytes modulus.length (powMod (leNat base) (leNat exponent) (leNat modulus)))
   else none
@@ -67,10 +67,10 @@ a `u64` (or the `u128` arithmetic overflows). -/
 def opCost (baseLen modulusLen : Nat) (exponent : Bytes) : Option Nat := do
   let mc ← multComplexity (max baseLen modulusLen)
   let oc :=
-    if isOne exponent then mc * modReductionComplexityFactor
-    else mc * max (adjustedExponentLength exponent) minExponentLength
+    if isOne exponent then mc * bigModExpModReductionComplexityFactor
+    else mc * max (adjustedExponentLength exponent) bigModExpMinExponentLength
   if oc ≥ 2 ^ 128 then none
-  let c := (oc + (costDivisor - 1)) / costDivisor
+  let c := (oc + (bigModExpCostDivisor - 1)) / bigModExpCostDivisor
   if c > u64Max then none else some c
 
 end Sbpf.Crypto.BigModExp

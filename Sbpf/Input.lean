@@ -27,24 +27,15 @@ alignment checks or the regions' host writability are inputs (`Placement`).
 
 namespace Sbpf.Input
 
-/-! ## Constants -/
+/-! ## Alignment
 
-/-- `MAX_PERMITTED_DATA_INCREASE` (solana-account-info): 10 KiB of growth per account
-and instruction. -/
-def maxDataIncrease : Nat := 10 * 1024
-
-/-- `BPF_ALIGN_OF_U128` (solana-program-entrypoint): 8. -/
-def alignU128 : Nat := 8
-
-/-- `MAX_ACCOUNTS_PER_INSTRUCTION` (txc/lib.rs:17). -/
-def maxAccountsPerInstruction : Nat := 255
-
-/-- `MAX_PERMITTED_DATA_LENGTH` (solana-system-interface): 10 MiB. -/
-def maxPermittedDataLength : Nat := 10 * 1024 * 1024
+The constants (`maxPermittedDataIncrease`, `bpfAlignOfU128`, `nonDupMarker`,
+`serAccountHeaderLen`, `serDupAccountLen`, `maxAccountsPerInstruction`,
+`maxPermittedDataLength`, the heap's) are in `Sbpf/Constants.lean`. -/
 
 /-- `(n as *const u8).align_offset(BPF_ALIGN_OF_U128)`: the padding that brings `n` to
 a multiple of 8. -/
-def alignOffset (n : Nat) : Nat := (alignU128 - n % alignU128) % alignU128
+def alignOffset (n : Nat) : Nat := (bpfAlignOfU128 - n % bpfAlignOfU128) % bpfAlignOfU128
 
 /-! ## Inputs -/
 
@@ -197,17 +188,18 @@ def writeAccount (a : Account) (idx : Nat) (changeable : Bool) (p : Placement) :
       { start := s.vaddr, content := a.data, hostMutable := changeable && !p.shared,
         hostOff := p.hostOff % hostAlign, account := if changeable then some idx else none }
     (s.vaddr,
-     { s with regions := s.regions ++ [r], vaddr := s.vaddr + (a.data.length + maxDataIncrease),
-              buf := s.buf ++ List.replicate alignU128 0,
-              regionStart := s.buf.length + (alignU128 - alignOffset a.data.length) })
+     { s with regions := s.regions ++ [r], vaddr := s.vaddr + (a.data.length + maxPermittedDataIncrease),
+              buf := s.buf ++ List.replicate bpfAlignOfU128 0,
+              regionStart := s.buf.length + (bpfAlignOfU128 - alignOffset a.data.length) })
 
 /-- The serialized size the serializer computes up front (rt/serialization.rs:509-546):
 it only matters for the padding before the account pointer array. -/
 def sizeBeforePointers (ix : Instruction) : Nat :=
   let accts := (List.range ix.ixAccounts.length).map fun k =>
     match ix.dupOf k with
-    | some _ => 8
-    | none => 1 + (3 + 4 + 32 + 32 + 8 + 8 + 8) + alignU128
+    | some _ => serDupAccountLen
+    -- the header, the data (none counted), the rent epoch and the alignment padding
+    | none => serAccountHeaderLen + 8 + bpfAlignOfU128
   8 + accts.sum + 8 + ix.data.length + 32
 
 /-- Serialize instruction account `k` (rt/serialization.rs:557-590); `metas` holds the
@@ -216,13 +208,13 @@ def serAccount (ix : Instruction) (metas : List AccountMeta) (k : Nat) : SerM Ac
   match ix.dupOf k with
   | some j =>
     let _ ← wr [BitVec.ofNat 8 j]
-    let _ ← wr (List.replicate 7 0)
+    let _ ← wr (List.replicate (serDupAccountLen - 1) 0)
     pure (metas.getD j default)
   | none =>
     let ia := ix.ixAccounts.getD k default
     let a := ix.account ia.index
     let flag := fun (b : Bool) => if b then (1 : BitVec 8) else 0
-    let vmAddr ← wr [0xff]
+    let vmAddr ← wr [BitVec.ofNat 8 nonDupMarker]
     let _ ← wr [flag ia.signer, flag ia.writable, flag a.executable]
     let _ ← wr [0, 0, 0, 0]
     let keyAddr ← wr a.key
@@ -286,11 +278,13 @@ def regionsMem (rs : List InputRegion) : Mem := fun a =>
 
 /-- The stack region: `stack_frame_size * max_call_depth` bytes, no gaps in v3. -/
 def stackRegion : Region :=
-  { start := mmStackStart, len := stackFrameSize * maxCallDepth, writable := true }
+  { start := mmStackStart, len := stackSize, writable := true }
 
-/-- `calculate_heap_cost` (rt/vm.rs:35-46) with the default `heap_cost` of 8: the CUs
-`create_vm!` charges before the VM starts. -/
-def heapCost (heapSize : Nat) : Nat := ((heapSize + 32 * 1024 - 1) / (32 * 1024) - 1) * 8
+/-- `calculate_heap_cost` (rt/vm.rs:35-46) with the default `heap_cost`: the CUs
+`create_vm!` charges before the VM starts, `heapPageCost` per `heapPageSize` page
+beyond the first. -/
+def heapCost (heapSize : Nat) : Nat :=
+  ((heapSize + heapPageSize - 1) / heapPageSize - 1) * heapPageCost
 
 /-- The state at the program's entry: `[rodata, stack, heap] ++ input regions`, the
 serialized input in memory (stack and heap zero), `r1 = MM_INPUT_START`, `r2` = the
@@ -348,7 +342,7 @@ def deAccount (ix : Instruction) (s : State) (k : Nat) (d : DeState) : Except In
       if !ia.writable then throw .readonlyLamportChange
       pure ({ a with lamports }, d.lamportsDelta + ((lamports : Int) - a.lamports))
     let postLen := (readLE s.mem (BitVec.ofNat 64 (m.vmLamportsAddr + 8)) 8).toNat
-    if postLen - m.originalDataLen > maxDataIncrease || postLen > maxPermittedDataLength then
+    if postLen - m.originalDataLen > maxPermittedDataIncrease || postLen > maxPermittedDataLength then
       throw .invalidRealloc
     let data := currentData s m.vmDataAddr m.originalDataLen
     -- `set_data_length` (txc/instruction_accounts.rs:197-207) if the length changed

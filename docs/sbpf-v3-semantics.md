@@ -108,6 +108,92 @@ enable_register_tracing` (false by default) (mol/program.rs:98-103; mol/lib.rs:8
 | heap size | 32768 | rt/execution_budget.rs:82; ep/lib.rs:39 |
 | CU limit | 1,400,000 | rt/execution_budget.rs:26, 76; mol/lib.rs:567 |
 
+### 1.4 Constants
+
+Every VM and runtime constant the model uses, and those a proof about a program will
+want, is defined once in `Sbpf/Constants.lean` (namespace `Sbpf`), as a plain literal
+with its source. `sbpf-run` prints them for the request `{"constants": true}`
+(`Sbpf.Constants.table`), and `conformance/src/constants.rs`, run first by `make
+difftest` (and as a unit test by `make test`), compares each one with the value of each
+of its Rust sources: the crates' public constants, the loader's `Config`,
+`SVMTransactionExecutionBudget::new_with_defaults(true)` and
+`SVMTransactionExecutionCost::default()`, the runtime's behaviour (`calculate_heap_cost`,
+`serialize_parameters`), or, for `MAX_SIGNERS`, `MAX_CPI_ACCOUNT_INFOS` and
+`ACCOUNT_INFO_BYTE_SIZE`, which rt/cpi.rs keeps private, their definition in the locked
+crate's source. It fails on a mismatch, on a constant the table misses, on a constant
+without a Rust source and on a Rust source without a constant. When the VM changes,
+bump the crate versions and `make difftest` lists every constant that moved.
+
+ep = `solana-program-entrypoint` 3.1.1, sysi = `solana-system-interface` 3.3.0, addr =
+`solana-address` 2.7.0, bme = `solana-big-mod-exp` 4.0.0.
+
+**Memory map, VM, budget**
+
+| Lean | Value | Source |
+|---|---|---|
+| `mmRegionSize` | 2^32 | `ebpf::MM_REGION_SIZE` (sbpf/ebpf.rs:41) |
+| `mmRodataStart`, `mmBytecodeStart`, `mmStackStart`, `mmHeapStart`, `mmInputStart` | 0, 0x1_0000_0000, 0x2_0000_0000, 0x3_0000_0000, 0x4_0000_0000 | `ebpf::MM_*_START` (sbpf/ebpf.rs:43-51); heap also `HEAP_START_ADDRESS` (ep/lib.rs:37) |
+| `hostAlign` | 16 | `ebpf::HOST_ALIGN` (sbpf/ebpf.rs:36) |
+| `stackFrameSize` | 4096 | `Config::stack_frame_size` (§1.3) |
+| `maxCallDepth` | 64 | `Config::max_call_depth`, `MAX_CALL_DEPTH` (rt/execution_budget.rs:24) |
+| `stackSize` | 262144 (`stackFrameSize * maxCallDepth`) | `Config::stack_size()` (sbpf/vm.rs:149) |
+| `instructionMeterCheckpointDistance` | 10000 | `Config` (sys/lib.rs:348; JIT only) |
+| `maxSbpfVersion` | 3 | end of `Config::enabled_sbpf_versions` (sys/lib.rs:340) |
+| `maxComputeUnitLimit` | 1,400,000 | `MAX_COMPUTE_UNIT_LIMIT`, `compute_unit_limit` (rt/execution_budget.rs:26) |
+| `defaultInstructionComputeUnitLimit` | 200,000 | `DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT` (rt/execution_budget.rs:31) |
+| `maxInstructionStackDepth` | 9 | `max_instruction_stack_depth` with SIMD-0268 (rt/execution_budget.rs:10) |
+| `maxCpiDepth` | 8 (`maxInstructionStackDepth - 1`) | nested CPIs |
+| `maxInstructionTraceLength` | 64 | `MAX_INSTRUCTION_TRACE_LENGTH` (txc/lib.rs:26) |
+| `sha256MaxSlices` | 20000 | `sha256_max_slices` (rt/execution_budget.rs:79) |
+| `defaultHeapSize` | 32768 | `HEAP_LENGTH` (ep/lib.rs:39), `heap_size` |
+| `minHeapFrameBytes`, `maxHeapFrameBytes` | 32768, 262144 | rt/execution_budget.rs:35-36 |
+| `heapPageSize` | 32768 | `calculate_heap_cost` (rt/vm.rs:35-46) |
+| `logMessagesBytesLimit` | 10000 | `LogCollector::default().bytes_limit` (svm-log-collector lib.rs:5) |
+
+**Accounts, instructions, input, CPI**
+
+| Lean | Value | Source |
+|---|---|---|
+| `maxAccountsPerInstruction` | 255 | txc/lib.rs:17 |
+| `maxAccountsPerTransaction` | 256 | txc/lib.rs:14 |
+| `maxInstructionDataLen` | 10240 | `MAX_INSTRUCTION_DATA_LEN` (txc/lib.rs:18), also CPI's limit |
+| `maxAccountDataLen` | 10 MiB | `MAX_ACCOUNT_DATA_LEN` (txc/lib.rs:19): the largest account (handler, CPI) |
+| `maxPermittedDataLength` | 10 MiB | `MAX_PERMITTED_DATA_LENGTH` (sysi lib.rs:22): the largest account (deserialization) |
+| `maxPermittedDataIncrease` | 10240 | `MAX_PERMITTED_DATA_INCREASE` (solana-account-info, ep): the largest resize per account and instruction |
+| `maxAccountDataGrowthPerInstruction` | 10240 | txc/lib.rs:24 |
+| `maxAccountDataGrowth` | 20 MiB (`Int`) | `MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION` (txc/lib.rs:23) |
+| `maxPermittedAccountsDataAllocationsPerTransaction` | 20 MiB | sysi lib.rs:30 |
+| `bpfAlignOfU128` | 8 | `BPF_ALIGN_OF_U128` (ep/lib.rs:380) |
+| `nonDupMarker` | 0xff | `NON_DUP_MARKER` (ep/lib.rs:42) |
+| `serAccountHeaderLen`, `serDupAccountLen` | 88, 8 | the serializer's layout (rt/serialization.rs:555-590), measured |
+| `maxSigners`, `maxCpiAccountInfos`, `accountInfoByteSize` | 16, 255, 80 | rt/cpi.rs:62, 106, 68 (private) |
+| `accountMetaSize` | 34 | `size_of::<AccountMeta>()` |
+| `maxReturnData` | 1024 | `MAX_RETURN_DATA` (solana-cpi lib.rs:330) |
+| `maxSeeds`, `maxSeedLen` | 16, 32 | addr lib.rs:58-60 |
+| `bigModExpMaxBytes`, `bigModExpMinExponentLength`, `bigModExpModReductionComplexityFactor` | 512, 75, 15 | bme lib.rs:23-27 |
+
+**Costs** (`SVMTransactionExecutionCost::default()`, rt/execution_budget.rs:205-262)
+
+| Lean | Value | Field |
+|---|---|---|
+| `syscallBaseCost`, `memOpBaseCost`, `cpiBytesPerUnit`, `sysvarBaseCost` | 100, 10, 250, 100 | `syscall_base_cost`, `mem_op_base_cost`, `cpi_bytes_per_unit`, `sysvar_base_cost` |
+| `log64Units`, `logPubkeyUnits` | 100, 100 | `log_64_units`, `log_pubkey_units` |
+| `createProgramAddressUnits`, `invokeUnits` | 1500, 946 | `create_program_address_units`, `invoke_units` |
+| `sha256BaseCost`, `sha256ByteCost` | 85, 1 | `sha256_base_cost`, `sha256_byte_cost` |
+| `heapPageCost` | 8 | `heap_cost` (`DEFAULT_HEAP_COST`) |
+| `getRemainingComputeUnitsCost` | 100 | `get_remaining_compute_units_cost` (unused: the syscall charges `syscall_base_cost`) |
+| `secp256k1RecoverCost` | 25000 | `secp256k1_recover_cost` |
+| `edwards{Validate,Add,Sub,Mul,MsmBase,MsmIncremental}Cost` | 159, 473, 475, 2177, 2273, 758 | `curve25519_edwards_*` |
+| `ristretto{Validate,Add,Sub,Mul,MsmBase,MsmIncremental}Cost` | 169, 521, 519, 2208, 2303, 788 | `curve25519_ristretto_*` |
+| `bn254{G1Add,G2Add,G1Mul,G2Mul}Cost` | 334, 535, 3840, 15670 | `alt_bn128_g{1,2}_{addition,multiplication}_cost` |
+| `bn254Pairing{First,Other}Cost` | 36364, 12121 | `alt_bn128_pairing_one_pair_cost_{first,other}` |
+| `bn254{G1Compress,G1Decompress,G2Compress,G2Decompress}Cost` | 30, 398, 86, 13610 | `alt_bn128_g{1,2}_{compress,decompress}` |
+| `bigModExpBaseCost`, `bigModExpCostDivisor` | 422, 189 | `big_modular_exponentiation_{base_cost,cost_divisor}` (also bme) |
+| `poseidonCostA`, `poseidonCostC` | 61, 542 | `poseidon_cost_coefficient_{a,c}` |
+| `blsG1{Add,Sub,Mul,Decompress,Validate}Cost` | 128, 129, 4627, 2100, 1565 | `bls12_381_g1_*` |
+| `blsG2{Add,Sub,Mul,Decompress,Validate}Cost` | 203, 204, 8255, 3050, 1968 | `bls12_381_g2_*` |
+| `blsOnePairCost`, `blsAdditionalPairCost` | 25445, 13023 | `bls12_381_{one,additional}_pair_cost` |
+
 ---
 
 ## 2. Instruction encoding

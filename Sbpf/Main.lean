@@ -15,7 +15,10 @@ import Sbpf.Run.Elf
 Reads one JSON case per line on stdin and prints one JSON outcome per line on stdout.
 `sbpf-difftest` (`conformance/src/difftest.rs`) is the client; it runs the same case in
 `solana-sbpf` 0.23.0 and compares. A line `{"elf": hex}` instead loads an ELF
-(`Sbpf/Run/Elf.lean`, compared by `conformance/src/elf_load.rs`).
+(`Sbpf/Run/Elf.lean`, compared by `conformance/src/elf_load.rs`), and a line
+`{"constants": true}` prints `{"constants": {name: n, ...}}`, the VM and runtime
+constants of `Sbpf/Constants.lean` (`Sbpf.Constants.table`), which
+`conformance/src/constants.rs` compares with the real crates'.
 
 Input (all numbers are JSON integers; `hex` strings are lowercase byte strings):
 
@@ -166,10 +169,10 @@ def parseEnv (j : Json) : Except String Env := do
   let logLimit ← match j.getObjVal? "log_limit" with
     | .ok Json.null => pure none
     | .ok v => some <$> v.getNat?
-    | .error _ => pure (some 10000)
+    | .error _ => pure (some logMessagesBytesLimit)
   return { programId := ← bytesD j "program_id" zeroKey,
            stackHeight := ← natD j "stack_height" 1, logLimit,
-           heapSize := ← natD j "heap_size" (32 * 1024),
+           heapSize := ← natD j "heap_size" defaultHeapSize,
            runtime := ← Runtime.parseEnv (sub "runtime"),
            hash := ← Hash.parseEnv (sub "hash"), curve := ← Curve.parseEnv (sub "curve"),
            cpi := ← Cpi.parseEnv (sub "cpi"), input := ← Input.parseEnv (sub "input") }
@@ -260,6 +263,10 @@ partial def main : IO UInt32 := do
       let j ← Json.parse line
       -- `{"elf": hex}`: the loader mode (`Sbpf/Run/Elf.lean`)
       if (j.getObjVal? "elf").toBool then return (texts, ← Elf.runCase j)
+      -- `{"constants": true}`: the constants of `Sbpf/Constants.lean`
+      if (j.getObjVal? "constants").toBool then
+        return (texts, Json.mkObj [("constants",
+          Json.mkObj (Constants.table.map fun (k, (v : Nat)) => (k, Lean.toJson v)))])
       if (j.getObjVal? "input").toBool then return (texts, ← Input.runInput j)
       runCase texts j
     match res with

@@ -54,8 +54,9 @@ def getStackHeight : SyscallImpl where
     consume syscallBaseCost
     ret (BitVec.ofNat 64 (← getEnv).stackHeight)
 
-/-- `BPF_ALIGN_OF_U128`, the allocation alignment when `check_aligned`. -/
-def allocAlign : Nat := 8
+/-- The allocation alignment when `check_aligned`: `BPF_ALIGN_OF_U128`
+(sys/lib.rs:774-778). -/
+abbrev allocAlign : Nat := bpfAlignOfU128
 
 /-- `sol_alloc_free_(size, free_addr)` (sys/lib.rs:758-791): no charge. With
 `Layout::from_size_align(size, 8)` invalid (`size > isize::MAX - 7`) it returns 0; a free
@@ -135,7 +136,7 @@ def getProcessedSiblingInstruction : SyscallImpl where
       let accLen ← readU64 (hdr + 8)
       if dataLen.toNat = e.data.length ∧ accLen.toNat = e.accounts.length then
         translateMut [MutRef.type pid 32 1, MutRef.slc dataAddr dataLen.toNat 1 1,
-          MutRef.slc accAddr accLen.toNat 34 1, MutRef.type hdr 16 8]
+          MutRef.slc accAddr accLen.toNat accountMetaSize 1, MutRef.type hdr 16 8]
         writeMem pid e.programId
         writeMem dataAddr e.data
         writeMem accAddr (e.accounts.flatMap accountMetaBytes)
@@ -145,6 +146,6 @@ def getProcessedSiblingInstruction : SyscallImpl where
   writes s :=
     let hdr := s.reg 2
     [(hdr.toNat, 16), ((s.reg 3).toNat, 32), ((s.reg 4).toNat, (readLE s.mem hdr 8).toNat),
-     ((s.reg 5).toNat, 34 * (readLE s.mem (hdr + 8) 8).toNat)]
+     ((s.reg 5).toNat, accountMetaSize * (readLE s.mem (hdr + 8) 8).toNat)]
 
 end Sbpf.Runtime
