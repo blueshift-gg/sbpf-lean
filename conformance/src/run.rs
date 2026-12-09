@@ -102,6 +102,17 @@ pub fn generic(o: &Options) -> bool {
             &format!("ELF loader (seed {}, {:.1?})", o.seed, t.elapsed()),
             true,
         );
+        // The program input (group E): directed cases and a quarter as many
+        // random ones, with their own coverage gate.
+        let t = std::time::Instant::now();
+        let n = (o.cases / 4).max(1);
+        let s = crate::input::run(&o.sbpf_run, n, o.seed, o.jobs);
+        ok &= s.report(&format!(
+            "input (seed {}, {} directed + {n} random, {:.1?})",
+            o.seed,
+            crate::input::TARGETS.len(),
+            t.elapsed()
+        ));
     }
     ok
 }

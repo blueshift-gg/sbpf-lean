@@ -447,9 +447,11 @@ Consequences:
 - Accesses in the gap between regions fault.
 - `addr + len` arithmetic happens in u64 with `checked_add`.
 
-On a failed map, the access-violation handler runs. For Mollusk's handler it is a
-no-op unless the region carries an account payload, so it does nothing for stack,
-heap, input-header or 0-account inputs (txc/transaction.rs:518-536).
+On a failed map by a load, a store or a syscall's *touch*, the access-violation
+handler runs. For Mollusk's handler it is a no-op unless the region carries an account
+payload, so it does nothing for stack, heap, input-header or 0-account inputs
+(txc/transaction.rs:518-536); for an account's data region it may grow the region
+(§4.5.4).
 
 ### 4.3 Stack frames
 
@@ -487,6 +489,201 @@ On entry, `r1 = 0x4_0000_0000` and `r2 = 0x4_0000_0010`, the vaddr of the instru
 data returned by `write_all` (rt/vm.rs:312-313; rt/serialization.rs:132-145, 590). All
 other registers are 0 except r10 (sbpf/vm.rs:381-387). The region is exactly
 `48 + L + pad` bytes and writable (rt/serialization.rs:210-217).
+
+This is the 0-account case of §4.5.
+
+### 4.5 Program input with accounts (group E; `Sbpf/Input.lean`)
+
+`Sbpf.Input.serialize`, `initState`, `deserialize` and `finish` model
+`serialize_parameters` / `deserialize_parameters` (rt/serialization.rs:239-334,
+490-698) as `execute` (rt/vm.rs:184-475) calls them for an upgradeable-loader program,
+with the access-violation handler (`Sbpf.accountGrow`, `Sbpf/Memory.lean`) in between.
+
+#### 4.5.1 Configuration
+
+`execute` passes `virtual_address_space_adjustments`, `account_data_direct_mapping` and
+`direct_account_pointers_in_program_input` from the feature set (rt/vm.rs:205-220); all
+three are on in `SVMFeatureSet::all_enabled()` (fs/lib.rs:61-62, 103). The program's
+owner is `bpf_loader_upgradeable`, not `bpf_loader_deprecated`, so the ABI is v1
+(`serialize_parameters_for_abiv1`). Only this combination is modelled: no copy of the
+account data into the input buffer, and the data length field reserves
+`MAX_PERMITTED_DATA_INCREASE = 10240` bytes of address space for growth. More than
+`MAX_ACCOUNTS_PER_INSTRUCTION = 255` instruction accounts fail with
+`MaxAccountsExceeded` before anything is written (rt/serialization.rs:253-256).
+
+#### 4.5.2 Layout (rt/serialization.rs:78-233, 490-610)
+
+The serializer writes one `AlignedMemory<16>` buffer from vaddr `0x4_0000_0000`
+(`MM_INPUT_START`):
+
+```
+u64   number of instruction accounts N
+per instruction account k:
+  duplicate (the first instruction account with the same transaction index is j < k):
+    u8 j, 7 zero bytes                                     (8 bytes)
+  otherwise:
+    u8 0xff (NON_DUP_MARKER)        <- metadata vm_addr
+    u8 is_signer, u8 is_writable, u8 executable            (flags of instruction account k)
+    4 zero bytes                    (the former original_data_len)
+    32 key                          <- vm_key_addr
+    32 owner                        <- vm_owner_addr
+    u64 lamports                    <- vm_lamports_addr
+    u64 data length (pre_len)
+    [data: not in the buffer; mapped directly, see 4.5.3]   <- vm_data_addr
+    8 zero bytes in the buffer, of which the next region skips 8 - align_offset(pre_len)
+    u64 rent epoch = u64::MAX
+u64   instruction data length L
+L     instruction data              <- r2 (instruction_data_offset)
+32    program id
+P     zero bytes, P = align_offset(size) (SIMD-0449; size below)
+8·N   u64 vm_addr of every instruction account (a duplicate repeats its original's)
+```
+
+`align_offset(n)` is `(8 - n % 8) % 8` (`BPF_ALIGN_OF_U128 = 8`). `size` is the
+up-front size estimate before the pointer array, `8 + Σ(104 per non-duplicate, 8 per
+duplicate) + 8 + L + 32` (rt/serialization.rs:509-546), which equals the bytes written
+so far. Each non-duplicate occupies 104 bytes of the buffer, of which 88 precede the
+data. The flags written are those of the instruction account at that position (the
+first occurrence); a duplicate's own flags are never written.
+
+Vaddrs are not buffer offsets: after each account's header the next vaddr jumps by
+`pre_len + 10240` (the data and its growth reserve), and the region that follows starts
+`8 - align_offset(pre_len)` bytes into the 8 padding bytes, so that its vaddr and its host
+address are both 8-aligned again (`write_account`, rt/serialization.rs:146-208). The
+rent epoch of an account whose data starts at vaddr `D` is therefore at
+`D + pre_len + 10240 + align_offset(pre_len)`.
+
+#### 4.5.3 Regions
+
+`serialize` returns, in address order:
+
+- *header regions*: the buffer from one `region_start` to the next (`push_region`,
+  rt/serialization.rs:210-217): the first from offset 0 to the end of account 0's 88
+  header bytes (or the whole buffer for 0 non-duplicates), then from each account's
+  skipped padding to the next account's data, and the last to the end. Host-mutable,
+  no payload, `hostOff = region_start mod 16`.
+- *data regions*, one per non-duplicate, at `vm_data_addr`, of the data's length
+  (`create_memory_region_of_account`, rt/serialization.rs:56-70; also for length 0). The
+  account is *changeable* if its instruction account is writable and the program owns
+  it (`can_data_be_changed`, txc/instruction_accounts.rs:338-349). Host-mutable iff
+  changeable and not `is_shared()`; payload (the transaction index) iff changeable.
+  `hostOff` is the data buffer's host address mod 16: not a property of the runtime but
+  of the allocator, so `Placement.hostOff` is an input (0 for every non-empty data
+  buffer the system allocators of macOS and glibc hand out; the difftest passes what it
+  observes).
+
+The VM's region list is `[rodata, stack, heap] ++` these (rt/vm.rs:144-160, 78-104);
+`initState` builds it. In `Region`, a data region is **writable iff changeable**
+(`InputRegion.toRegion`): a store to a changeable but shared region fails `map`, runs
+the handler, which points the region at the (unshared) account data and makes it
+mutable, and succeeds (txc/transaction.rs:614-622), so a program cannot tell the two
+apart. Only the host address may change on unsharing (a fresh allocation, 16-aligned
+under the allocators above); the model keeps `hostOff`. `Region.account` is the payload.
+
+#### 4.5.4 The access-violation handler (txc/transaction.rs:518-623; sbpf/memory_region.rs:838-879)
+
+`MemoryMapping::store` (and so `st`/`stx`) and the syscalls' touch
+(`touch_type_mut` / `touch_slice_mut`, sys/lib.rs:631-656: used by `translate_mut!`,
+which `sol_memset_` and `sol_memcmp_` use, and directly by `sol_memmove_`/`sol_memcpy_`,
+sys/mem_ops.rs:146) call `map_with_access_violation_handler`; loads and other syscall
+translations call `map`.
+When `map` fails the handler gets a clone of the region `find_region` picked and
+`max_len` = the next region's start minus this region's start (`u64::MAX` minus it for
+the last). For a region with a payload, a store of `len` bytes at `addr`:
+
+1. `requested = addr + len - start` (saturating); return if `requested > max_len`;
+2. touch the account; if `requested` exceeds the region, resize the account data to
+   `new_len = min(max_len, MAX_ACCOUNT_DATA_LEN = 10 MiB, old_len + remaining)` with
+   zeros, `remaining = max(0, 20 MiB - resize_delta)`, and add `new_len - old_len` to
+   `resize_delta`;
+3. point the region at the account data, mutable, of the account's length.
+
+Then `map` is retried on the clone, which replaces the region if it succeeds. For a
+data region `max_len = pre_len + 10240`, so a store anywhere in the reserve grows the
+account at once to `pre_len + 10240` (not to `requested`); a store that ends past the
+reserve faults. A store that *starts* at or after the reserve's end is in the next
+header region. When the retry fails (only when the 10 MiB cap or the transaction's
+growth budget binds) the run ends with an access violation and the account change is
+unobservable, so `Sbpf.accountGrow` only returns growth that makes the access fit.
+Throughout a run that continues, an account's data length is its region's length.
+
+The model runs the handler in `st`/`stx` (`Sbpf.storeH`) and in `translate_mut!`'s
+touch (`Sbpf.touchAccess`). **Open:** `sol_memcpy_`, `sol_memmove_`, `sol_memset_` and
+`sol_memcmp_`'s result (`Sbpf/Syscalls/Mem.lean`) still touch with `map` only, so a
+memory syscall that writes past an account's current data length (into its reserve)
+fails in the model and succeeds in the VM; fixing it means threading the handler's
+state through `memmoveBody` and weakening `Syscall.body_keeps` (`Sbpf/Symbolic.lean`),
+which assumes a successful body keeps the regions.
+
+#### 4.5.5 Deserialization and the balance check (rt/serialization.rs:612-698; txc/transaction.rs:461-492)
+
+After the program exits with `r0 = 0` (rt/vm.rs:478-485), for each instruction account
+in order, skipping duplicates, with the transaction's accounts as they are by then
+(`Input.deserialize`):
+
+1. read the owner and the lamports from the header (the buffer offsets deserialization
+   computes are the fields' offsets; the header regions are slices of that buffer);
+2. if the lamports changed, `set_lamports`: `ExternalAccountLamportSpend` if the program
+   does not own the account and they decreased, else `ReadonlyLamportChange` if the
+   instruction account is not writable; the change is added to the lamports delta;
+3. read the data length field `post_len`: `InvalidRealloc` if it exceeds `pre_len` by
+   more than 10240 or exceeds 10 MiB;
+4. the data is the data region's bytes (direct mapping: the program's stores went into
+   the account), of the region's current length; if that length differs from
+   `post_len`, `set_data_length(post_len)`: `InvalidRealloc` above 10 MiB,
+   `MaxAccountsDataAllocationsExceeded` if `resize_delta` would pass 20 MiB, then
+   `ReadonlyDataModified` (not writable), `ExternalAccountDataModified` (not owned);
+   otherwise truncate or zero-extend and update `resize_delta`;
+5. if the owner changed, `set_owner`, last: `ModifiedProgramId` unless the program owns
+   the account, it is writable and its (new) data is all zero.
+
+The first error is the instruction's error. Key, flags, executable, rent epoch and
+`original_data_len` are never read back. `TransactionContext::pop` then fails with
+`UnbalancedInstruction` if the lamports delta is not 0 (`Input.finish`; the delta is 0
+when a top-level instruction starts). `MaxAccountsDataAllocationsExceeded` and the
+lamports delta's `ArithmeticOverflow` cannot happen within one top-level instruction
+(255 accounts grow by at most 2.6 MB); the model has the first, not the second.
+
+#### 4.5.6 Entry state
+
+`Input.initState ix entry cu heapSize rodata rodataHostOff env`: the regions of 4.5.3
+behind rodata, the 256 KiB stack and the heap, memory = the regions' contents (stack and
+heap zero), `r1 = 0x4_0000_0000`, `r2` = the instruction data's vaddr, `r10 =
+0x2_0000_1000` (rt/vm.rs:312-313; sbpf/vm.rs:381-387), `env.programId` = the program
+account's key, `env.heapSize`, `env.input.metas`. `cu` is the meter when the VM starts:
+`create_vm!` has already charged `Input.heapCost heapSize` (rt/vm.rs:35-46, 108-120).
+
+#### 4.5.7 Assumptions shared with CPI (group D)
+
+- `InputEnv.metas` is `accounts_metadata` (one entry per instruction account,
+  duplicates repeat their original's); the CPI syscalls' address checks should read it.
+- A data region is identified by `Region.account = some i` (transaction index i), its
+  start is `vm_data_addr`, its reserve ends at the next region's start, and **its
+  length is the account's current data length**. After a CPI the runtime resizes the
+  caller's account and its region (`modify_memory_region_of_account` /
+  `create_memory_region_of_account`, rt/serialization.rs:23-70); the CPI model must keep
+  this invariant, zero bytes it exposes, and update `InputState.resizeDelta`.
+- During the run, an account's lamports, owner and data length live only in its header
+  fields in memory (the program's view); `Input.Instruction.accounts` is the state at
+  serialization. A callee's changes reach the caller through those fields and the data
+  region, as the runtime's `update_caller_account` writes them.
+
+#### 4.5.8 Differential test (`conformance/src/input.rs`)
+
+Each case: random transaction accounts (0 to 5 besides the loader and the program;
+data lengths 0, small, unaligned, 10240±1, up to 40000 and one of 10 MiB - 16; owned by
+the program or not; executable; shared or not), up to 7 instruction accounts with
+duplicates and random flags, 0 to 40 bytes of instruction data, and up to 6 stores
+(lamport transfers and changes, data length changes within and past the limits, owner
+changes, data stores within and past the data and the reserve, header bytes, random
+input addresses). The reference runs the real serializer, `MemoryMapping::store` with
+the real handler, `deserialize_parameters` and `pop`. Compared: the buffer, every
+region (vaddr, length, host mutability, payload, host offset, FNV of the bytes), the
+metadata, `r2`, how many stores succeeded, the regions after them, `resize_delta`
+(unless a store faulted) and the result (the error, or every account's lamports,
+owner, executable flag, data length and data hash). 36 classes (`TARGETS`): each has a
+directed case, and the phase fails unless every one is covered by an agreeing case.
+`sbpf-difftest --input-only N` runs only this phase.
 
 ---
 
@@ -755,7 +952,8 @@ message can still be accepted after a truncation.
   its `hostOff` is that offset modulo 16 (0 for the difftest's ELFs).
 - `translate_mut!(…)` (sys/lib.rs:662-713) takes a list of `&mut T` / `&mut [T]`
   references. It first **touches** each one for store, in order
-  (`map_with_access_violation_handler`; an empty slice is not touched), then
+  (`map_with_access_violation_handler`, which may grow an account's data region,
+  §4.5.4; an empty slice is not touched), then
   translates each for store with the alignment check, then fails with
   `CopyOverlapping` if two host ranges overlap (`is_nonoverlapping`). Distinct regions
   are distinct host buffers and an empty slice is a dangling pointer of length 0, so two
@@ -867,6 +1065,9 @@ difftest's generator never calls these syscalls.
 | B | `Pda.lean` | `sol_create_program_address`, `sol_try_find_program_address` |
 | C | `Curve.lean` | `sol_secp256k1_recover`, `sol_curve_validate_point`, `sol_curve_group_op`, `sol_curve_multiscalar_mul`, `sol_curve_decompress`, `sol_curve_pairing_map`, `sol_alt_bn128_group_op`, `sol_alt_bn128_compression`, `sol_big_mod_exp`, `sol_poseidon` |
 | D | `Cpi.lean` | `sol_invoke_signed_c`, `sol_invoke_signed_rust` |
+
+Group E (the program input, §4.5) adds no syscall; it gives `translate_mut!`'s touch
+the access-violation handler (§4.5.4).
 
 ---
 

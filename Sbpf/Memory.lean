@@ -17,7 +17,8 @@ Address translation of the `UnalignedMemoryMapping` that v3 uses under Mollusk (
 Otherwise it raises an access violation. So an access must lie entirely in one region;
 straddling a region's end faults even if the next region is adjacent. Mollusk's
 access-violation handler (txc/transaction.rs:518-536) only acts on regions that carry
-an account payload, which this model has none of (0-account inputs, note §4.4).
+an account payload (`Region.account`): for those, a store that does not fit may grow
+the region first (`accountGrow`, `storeH`, note §4.5.4).
 
 Alignment is never checked for instruction loads and stores (`read_unaligned`).
 -/
@@ -76,5 +77,85 @@ the new memory, or an access violation. -/
 def store (s : State) (addr : BitVec 64) (n : Nat) (v : BitVec 64) : Except Fault Mem := do
   let _ ← translate s.regions true addr n
   pure (writeLE s.mem addr n v)
+
+/-! ## The access-violation handler (txc/transaction.rs:518-623)
+
+`MemoryMapping::store` and the syscalls' `touch` go through
+`map_with_access_violation_handler` (sbpf/memory_region.rs:838-879): when `map` fails,
+the region `find_region` picked (if any) is cloned and handed to the transaction
+context's handler, with `max_len` = the next region's start minus the region's start
+(`u64::MAX` minus it for the last region); if the clone then maps the access it replaces
+the region. Loads never change anything (the handler returns at once). Under
+`virtual_address_space_adjustments` and `account_data_direct_mapping` (both on), the
+handler, for a region with a payload (the account's index in the transaction):
+
+1. returns unless `requested = addr + len - start` (saturating) is at most `max_len`;
+2. touches the account; if `requested` exceeds the region, resizes the account data to
+   `new_len = min(max_len, MAX_ACCOUNT_DATA_LEN, old_len + remaining)` with zeros, where
+   `remaining = max(0, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION - resize_delta)`, and
+   adds `new_len - old_len` to `resize_delta`;
+3. points the region at the account data (`raw_mut_data_slice`): mutable, of the
+   account's length.
+
+A payload region is writable in this model (note §4.5.3), so `map` only fails for it
+when the access ends beyond the region (a read-only payload region, which only CPI
+could leave behind, is made writable as step 3 does). When the retried access still fails (the
+growth limits bind) the run ends with an access violation, and the handler's changes to
+the account are unobservable; `accountGrow` therefore only reports growth that makes
+the access fit. The account's data length is the region's length throughout. -/
+
+/-- `MAX_ACCOUNT_DATA_LEN` (txc/lib.rs:19): 10 MiB. -/
+def maxAccountDataLen : Nat := 10 * 1024 * 1024
+
+/-- `MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION` (txc/lib.rs:23): 20 MiB. -/
+def maxAccountDataGrowth : Int := 2 * maxAccountDataLen
+
+/-- `max_len` of the handler: the start of the region after `r` (by start address)
+minus `r`'s start, or `u64::MAX` minus it for the last region. -/
+def handlerMaxLen (rs : List Region) (r : Region) : Nat :=
+  let next := rs.foldl (fun acc q =>
+    if r.start < q.start && q.start.toNat < acc then q.start.toNat else acc) (2 ^ 64 - 1)
+  next - r.start.toNat
+
+/-- `rs` with region `r` (identified by its start) replaced by `r'`. -/
+def replaceRegion (rs : List Region) (r r' : Region) : List Region :=
+  rs.map fun q => if q.start = r.start then r' else q
+
+/-- The access-violation handler for a store of `n` bytes at `addr` (see the section
+doc): the state with the account's region grown so that the access fits, or `none` if
+the handler does not make it fit. The new bytes are zero. -/
+def accountGrow (s : State) (addr : BitVec 64) (n : Nat) : Option State :=
+  match findRegion s.regions addr with
+  | none => none
+  | some r =>
+    match r.account with
+    | none => none
+    | some _ =>
+      let maxLen := handlerMaxLen s.regions r
+      let requested := min (addr.toNat + n) (2 ^ 64 - 1) - r.start.toNat
+      if requested ≤ maxLen then
+        let remaining := (max 0 (maxAccountDataGrowth - s.sys.input.resizeDelta)).toNat
+        let newLen := if r.len < requested then
+          min (min maxLen maxAccountDataLen) (r.len + remaining) else r.len
+        if requested ≤ newLen then
+          let r' := { r with len := newLen, writable := true }
+          some { s with
+            regions := replaceRegion s.regions r r'
+            mem := writeBytes s.mem (r.start + BitVec.ofNat 64 r.len)
+              (List.replicate (newLen - r.len) 0)
+            sys := { s.sys with input :=
+              { s.sys.input with resizeDelta := s.sys.input.resizeDelta + (newLen - r.len : Nat) } } }
+        else none
+      else none
+
+/-- `MemoryMapping::store` with the access-violation handler, as `st`/`stx` run it:
+the new state, or an access violation. -/
+def storeH (s : State) (addr : BitVec 64) (n : Nat) (v : BitVec 64) : Except Fault State :=
+  match store s addr n v with
+  | .ok m => .ok { s with mem := m }
+  | .error f =>
+    match accountGrow s addr n with
+    | some s' => (store s' addr n v).map fun m => { s' with mem := m }
+    | none => .error f
 
 end Sbpf

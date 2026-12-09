@@ -12,6 +12,8 @@
 //!   opcode-set check against `Sbpf/Isa.lean` and the v3 verifier;
 //! - `difftest`: cases, the reference run, the model process, comparison,
 //!   the regression and generated phases;
+//! - `input`: the program input (serialization, the access-violation handler,
+//!   deserialization) against the runtime's (group E);
 //! - `run`: the generic driver the `sbpf-difftest` binary (and dependants
 //!   such as solana-compiler-builtins' `xtask difftest`) call.
 
@@ -21,6 +23,7 @@ pub mod elf;
 pub mod elf_load;
 pub mod env;
 pub mod generate;
+pub mod input;
 pub mod run;
 pub mod syscalls;
 pub mod vm;

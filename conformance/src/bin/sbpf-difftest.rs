@@ -24,7 +24,9 @@ With neither --regressions, --cases nor --elf: the regressions and 10000 generat
   --regressions-dir D  the regression cases (default conformance/tests/regressions)
   --isa PATH           the model's opcode table (default Sbpf/Isa.lean of this checkout)
   --failures DIR       where mismatching generated cases are saved
-                       (default conformance/target/difftest-failures)";
+                       (default conformance/target/difftest-failures)
+  --input-only N       only the program-input phase (src/input.rs): its
+                       directed cases and N random ones";
 
 fn usage_exit(msg: &str) -> ! {
     eprintln!("{msg}\n{USAGE}");
@@ -47,6 +49,7 @@ fn main() {
     };
     let mut regressions_dir = conf::regressions_dir();
     let mut elf_files: Vec<PathBuf> = Vec::new();
+    let mut input_only: Option<u64> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || {
@@ -65,6 +68,7 @@ fn main() {
             "--isa" => o.isa = PathBuf::from(val()),
             "--failures" => o.failures = PathBuf::from(val()),
             "--elf" => elf_files.push(PathBuf::from(val())),
+            "--input-only" => input_only = Some(val().parse().expect("--input-only")),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return;
@@ -81,6 +85,11 @@ fn main() {
             "no model at {} (run `lake build sbpf-run` in the sbpf-lean root, or pass --sbpf-run)",
             o.sbpf_run.display()
         ));
+    }
+    if let Some(n) = input_only {
+        let s = conf::input::run(&o.sbpf_run, n, o.seed, o.jobs);
+        run::finish(s.report("input"));
+        return;
     }
     run::banner();
     if !elf_files.is_empty() && !regressions && cases.is_none() {

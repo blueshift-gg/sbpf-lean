@@ -24,8 +24,9 @@ Input (all numbers are JSON integers; `hex` strings are lowercase byte strings):
   "vaddr": n?,                        -- text vaddr, default 0x100000000
   "entry": n, "cu": n, "regs": [r0, ..., r10],
   "regions": [{"vaddr": n, "len": n, "writable": b, "data": hex,  -- data is a
-               "host_off": n?}],      -- prefix of the region, the rest is zero;
-                                      -- host_off: `Region.hostOff`, default 0
+               "host_off": n?,        -- prefix of the region, the rest is zero;
+               "account": n?}],       -- host_off: `Region.hostOff`, default 0;
+                                      -- account: `Region.account` (handler payload)
   "check": [[addr, len], ...],        -- memory ranges to report on exit
   "trace": b?,                        -- also print the full register trace
   "env": {                            -- `Sbpf.Env`, every field optional
@@ -33,6 +34,9 @@ Input (all numbers are JSON integers; `hex` strings are lowercase byte strings):
     "runtime": {...}?,                -- Sbpf/Run/Runtime.lean
     "hash": {...}?, "curve": {...}?, "cpi": {...}?, "input": {...}? } }  -- Sbpf/Run/<Group>.lean
 ```
+
+A line with an `input` object instead is an input case (serialization, stores,
+deserialization; `Sbpf/Run/Input.lean`).
 
 Output:
 
@@ -71,6 +75,7 @@ structure RegionInit where
   writable : Bool
   data : ByteArray
   hostOff : Nat := 0
+  account : Option Nat := none
 
 /-- Initial memory: region data, zero elsewhere. -/
 def initMem (rs : Array RegionInit) : Mem := fun a =>
@@ -190,7 +195,8 @@ def runCase (texts : Std.HashMap String ByteArray) (j : Json) :
     pure ({ vaddr := ← getNat r "vaddr", len := ← getNat r "len",
             writable := ← (← r.getObjVal? "writable").getBool?,
             data := ← ofHex (← (← r.getObjVal? "data").getStr?),
-            hostOff := ← natD r "host_off" 0 } : RegionInit)
+            hostOff := ← natD r "host_off" 0,
+            account := ← (field? r "account").mapM (·.getNat?) } : RegionInit)
   let checkJ ← (← j.getObjVal? "check").getArr?
   let checks ← checkJ.mapM fun c => do
     let c ← c.getArr?
@@ -199,7 +205,7 @@ def runCase (texts : Std.HashMap String ByteArray) (j : Json) :
   let p : Program := { text, vaddr := BitVec.ofNat 64 vaddr }
   let regions := inits.toList.map fun r =>
     ({ start := BitVec.ofNat 64 r.vaddr, len := r.len, writable := r.writable,
-       hostOff := r.hostOff } : Region)
+       hostOff := r.hostOff, account := r.account } : Region)
   let env ← parseEnv ((field? j "env").getD (Json.mkObj []))
   let s0 : State :=
     { regs := fun r => BitVec.ofNat 64 regVals[r.val]!, pc := entry, mem := initMem inits,
@@ -238,6 +244,7 @@ partial def main : IO UInt32 := do
       let j ← Json.parse line
       -- `{"elf": hex}`: the loader mode (`Sbpf/Run/Elf.lean`)
       if (j.getObjVal? "elf").toBool then return (texts, ← Elf.runCase j)
+      if (j.getObjVal? "input").toBool then return (texts, ← Input.runInput j)
       runCase texts j
     match res with
     | .ok (texts, out) =>

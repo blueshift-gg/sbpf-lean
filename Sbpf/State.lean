@@ -16,7 +16,8 @@ covers §3.8 (frames), §4 (memory map) and §5 (metering).
   `regions` are ever read or written (every access goes through `Sbpf.translate` in
   `Sbpf/Memory.lean` first); bytes outside the regions are irrelevant.
 * `regions` is the VM's region table (`MemoryMapping`, note §4.1): start, length and
-  writability. It never changes during a run. It lives in the state, not in `Program`,
+  writability. It only changes when a store grows an account's data region
+  (`Sbpf.accountGrow`). It lives in the state, not in `Program`,
   because the input region depends on the instruction data.
 * `frames` is the call stack of `push_frame` (note §3.8), innermost first. Its length
   is the VM's `call_depth`.
@@ -69,12 +70,19 @@ that translate a typed pointer check its host alignment (`check_aligned`, rt/mem
 29-43), so this is observable. It is 0 for the stack, the heap and the serialized input
 (each its own `AlignedMemory<16>` buffer: rt/mem_pool.rs, rt/serialization.rs) and for
 rodata when its file offset is a multiple of 16 (the ELF bytes are an
-`AlignedMemory<16>` and v3 rodata is borrowed from them, sbpf/elf.rs:579). -/
+`AlignedMemory<16>` and v3 rodata is borrowed from them, sbpf/elf.rs:579).
+
+`account` is the region's `access_violation_handler_payload`: `some i` for the directly
+mapped data of the transaction account `i` that the program may change (note §4.5). A
+store that does not fit such a region runs the access-violation handler, which may grow
+it (`Sbpf.accountGrow`, `Sbpf/Memory.lean`); that is the only way a region changes during
+a run (outside CPI). -/
 structure Region where
   start : BitVec 64
   len : Nat
   writable : Bool
   hostOff : Nat := 0
+  account : Option Nat := none
   deriving DecidableEq, Repr, Inhabited
 
 /-- A `CallFrame` (sbpf/vm.rs:241-249): the return pc, the caller's `r6..r9` and its
@@ -91,7 +99,7 @@ structure State where
   frames : List Frame
   /-- Compute units left (`P - D`, see the module doc). -/
   cu : Nat
-  /-- The region table (constant during a run). -/
+  /-- The region table (constant except for account growth, `Sbpf.accountGrow`). -/
   regions : List Region := []
   /-- The transaction's return data. -/
   returnData : List (BitVec 8) := []

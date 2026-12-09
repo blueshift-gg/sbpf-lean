@@ -341,11 +341,11 @@ theorem wpInsn_sound {p : Program} {W : BitVec 64 → Prop} {s : State} {i : Ins
   · -- st
     obtain ⟨ha, hw, hk⟩ := h
     refine ⟨_, ?_, hk, Keeps.store hw _ _⟩
-    simp [store_ok ha, stepWith, State.advance]; rfl
+    simp [storeH, store_ok ha, stepWith, State.advance]
   · -- stx
     obtain ⟨ha, hw, hk⟩ := h
     refine ⟨_, ?_, hk, Keeps.store hw _ _⟩
-    simp [store_ok ha, stepWith, State.advance]; rfl
+    simp [storeH, store_ok ha, stepWith, State.advance]
   · -- alu32
     obtain ⟨hd, h⟩ := h
     split at h
