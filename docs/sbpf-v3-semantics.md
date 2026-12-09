@@ -1003,6 +1003,95 @@ The linker behaviour above (no rodata segment, function pointers as `lddw` const
 is observed from this one build of `sbpf-linker` 0.2.8. It was not checked against
 `sbpf-linker` source.
 
+### 7.3 The loader in Lean (`Sbpf/Elf.lean`, group F)
+
+`Sbpf.loadElf : ByteArray → Except LoadError (Program × Rodata × Nat)` is what the
+program cache does with the bytes of an account (rt/program_cache_entry.rs:207-216):
+`Executable::load` (sbpf/elf.rs:470-485) then `Executable::verify::<RequisiteVerifier>`
+(sbpf/elf.rs:379-386, sbpf/verifier.rs:214-413). It returns the text (bytes and vaddr,
+as `Program`), the rodata (`Rodata`: the read-only `Region` at `MM_RODATA_START` with
+its `hostOff`, and its bytes) and the entry pc, or the first error. `Sbpf.initState`
+builds the VM's state at the entry from that and the input regions: regions rodata,
+stack (`4096 · 64` bytes, writable), heap (`env.heapSize`) then the input
+(rt/vm.rs:60-101); `r1 = MM_INPUT_START`, `r2` given (rt/vm.rs:312-313), `r10 =
+MM_STACK_START + 4096` (sbpf/vm.rs:381-387), the rest 0.
+
+Steps and errors, in source order (the error text is the Rust `Debug`, which the
+difftest compares):
+
+| Check | Error |
+|---|---|
+| fewer than 52 bytes (`get_sbpf_version` reads `e_flags` at 48, sbpf/elf.rs:1279-1295) | `ValueOutOfBounds` |
+| `e_flags ≥ 4` (V4 and Reserved are not in `V0..=V3`) | `UnsupportedSBPFVersion` |
+| `e_flags ∈ {0,1,2}` | lenient parser: **not modelled** (`LoadError.lenient`) |
+| fewer than 64 bytes (`parse_file_header`, sbpf/elf_parser/mod.rs:272-289) | `ValueOutOfBounds` |
+| the file-header condition of §7.1 (sbpf/elf.rs:505-528) | `FailedToParse("invalid file header")` |
+| `phdr[0].p_flags = PF_R` but `e_phnum < 2` (sbpf/elf.rs:537-545) | `FailedToParse("invalid file header")` |
+| each *expected* header (1 or 2, sbpf/elf.rs:546-566) | `InvalidProgramHeader` |
+| `e_entry + 7` (saturating) outside `[p_vaddr, p_vaddr + p_memsz)` of the text, or `e_entry % 8 ≠ 0` (sbpf/elf.rs:583-591) | `FailedToParse("invalid file header")` |
+| the verifier, slot by slot | `VerifierError` (below) |
+
+The alignment checks of `parse_file_header` and `slice_from_bytes` cannot fail (the
+bytes are first copied into an `AlignedMemory<16>`, sbpf/elf.rs:497). Program headers
+after the expected ones are never read: an ELF with 3 headers whose last is garbage
+loads. `e_type`, `e_shoff`, `e_shentsize`, `e_shnum`, `e_shstrndx` and `p_align` are
+never checked. The text segment's `p_offset` must be the end of the previous
+segment (or of the header table), so the layout is fixed by the sizes.
+
+**Rodata host alignment.** The rodata region borrows the aligned copy, so its host
+address modulo 16 is its file offset modulo 16. With a `PF_R` header that offset is
+`64 + 56 · e_phnum`, so it is 8 when `e_phnum` is odd (e.g. 3 headers), else 0. Without
+one the region is empty (at offset `64 + 56 · e_phnum`). This is `Region.hostOff`.
+
+**Function registry.** Empty: `enable_symbol_and_section_labels` is off, so the strict
+parser registers no symbols (sbpf/elf.rs:598-664). Static syscalls resolve by hash
+when executed (§3.6, §3.9).
+
+**Verifier for v3** (`Sbpf.Elf.verifyE`; `Sbpf.verify` is the same check as a `Bool`,
+and `verifyE_ok` proves they accept the same programs). Per slot, the opcode's own
+check first, then `check_registers`:
+
+- unknown opcode (not in §2.4, including `0x00`) → `UnknownOpCode(opc, pc)`;
+- `lddw`: `(pc + 1) · 8 ≥ len` → `LDDWCannotBeLast`; next slot's opcode ≠ 0 →
+  `IncompleteLDDW(pc)`; the loop then skips the second slot, whose other fields are
+  never checked;
+- jumps (class 5 except `call`/`callx`/`exit`, and JMP32): the target `pc + 1 + off`
+  outside `[0, len/8)` → `JumpOutOfCode(target as usize, pc)` (a negative target
+  prints as `2^64 - k`); a target slot with opcode 0 → `JumpToMiddleOfLDDW(target,
+  pc)`. **Any** opcode-0 slot counts, not only an `lddw` tail; one that is not an
+  `lddw` tail fails `UnknownOpCode` itself, unless the jump comes first;
+- `div`/`mod` by immediate (`0x34 0x94 0x37 0x97`) with `imm = 0` → `DivisionByZero`;
+- immediate shifts with `imm < 0` or `imm ≥ 32/64` → `ShiftWithOverflow(imm as u64,
+  32|64, pc)` (the sign-extended value);
+- `le`/`be` with `imm ∉ {16, 32, 64}` → `UnsupportedLEBEArgument`;
+- `callx` with `dst > 9` → `InvalidRegister` (before the register check);
+- then `src > 10` → `InvalidSourceRegister`; `dst = 10` on a non-store →
+  `CannotWriteR10`; `dst > 10` → `InvalidDestinationRegister`.
+
+**Surprise:** an `lddw`'s register errors name its **second** slot (`pc + 1`): the
+`lddw` arm increments `insn_ptr` before `check_registers(&insn, …, insn_ptr)`
+(sbpf/verifier.rs:232-235, 410). Found by the differential test.
+
+Not checked by the v3 verifier: `call imm` targets (an out-of-range `src = 1` call or
+an unknown syscall hash fails only when executed, §3.6), the last instruction (no
+"must end in `exit`/`ja`" rule; running off the end is `ExecutionOverrun` at run time),
+`callx` targets, and the second slot of `lddw` beyond its opcode. `ProgramLengthNotMultiple`
+and `NoProgram` cannot follow a successful load (the text header is a non-empty
+multiple of 8), and the final `insn_ptr != len / 8` check cannot fire. On x86_64 the
+program cache then JIT-compiles (rt/program_cache_entry.rs:222-232); its errors are not
+modelled (the reference here runs on arm64).
+
+**Differential test** (`conformance/src/elf_load.rs`, run by `make difftest` after the
+generated phase, as many ELFs as generated cases): valid ELFs built like `elf::build`
+(sometimes with 1-2 extra random program headers) holding a generated program and
+random rodata, then mutated (header fields, program-header fields, entry, truncation,
+appended bytes, opcodes, registers, immediates, jump offsets, `lddw` halves). Both
+sides must agree on the outcome (the error's `Debug` text, or the text bytes and vaddr,
+the rodata bytes, vaddr and host offset, the text's offset relative to the rodata and
+the entry), and every outcome kind in `elf_load::KINDS` must be reached.
+`sbpf-difftest --elf FILE` compares real files (and, for an accepted file, checks that
+`elf::parse`, the reader `xtask extract` uses, takes the same text, rodata and entry).
+
 ---
 
 ## 8. Other details the Lean model must get exactly right
