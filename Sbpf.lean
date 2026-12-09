@@ -11,5 +11,6 @@ import Sbpf.Cfg
 import Sbpf.Symbolic
 import Sbpf.Vcgen
 import Sbpf.VcgenTac
+import Sbpf.Elf
 
 /-! sBPF v3 machine model. -/
