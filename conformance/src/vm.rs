@@ -156,6 +156,8 @@ pub struct VmRun {
     /// Final contents of the case's regions, in order.
     pub mem: Vec<Vec<u8>>,
     pub trace: Vec<[u64; 12]>,
+    /// The final account data regions of a CPI case (`crate::syscalls::cpi`).
+    pub cpi: crate::syscalls::cpi::Observed,
 }
 
 /// Stakes for `sol_get_epoch_stake` (`InvokeContextCallback`).
@@ -329,8 +331,11 @@ macro_rules! with_env {
                 AccountSharedData::new(0, 0, &loader_key),
             ),
         ];
-        for k in &env.tx.accounts {
-            accounts.push((Pubkey::new_from_array(*k), AccountSharedData::default()));
+        for (i, k) in env.tx.accounts.iter().enumerate() {
+            accounts.push((
+                Pubkey::new_from_array(*k),
+                crate::syscalls::cpi::account(&env.cpi, i),
+            ));
         }
         let n_top = env.tx.before.len() + 1 + env.tx.after;
         let mut transaction_context = TransactionContext::new(
@@ -461,7 +466,7 @@ pub fn model_env(env: &Env) -> Value {
         },
         "hash": crate::syscalls::hash::model_env(&env.hash),
         "curve": crate::syscalls::curve::model_env(&env.curve),
-        "cpi": crate::syscalls::cpi::model_env(&env.cpi),
+        "cpi": crate::syscalls::cpi::model_env(&invoke_context, &env.cpi),
     });
     drop(log_collector);
     out
@@ -494,12 +499,14 @@ pub fn run_env(
     let result;
     let return_data;
     let return_program;
-    let logs;
+    let logs: Vec<Vec<u8>>;
     let remaining;
     let remaining_raw;
     let trace;
+    let cpi;
     {
         with_env!(invoke_context, log_collector, _cache, env, vec![]);
+        crate::syscalls::cpi::begin_run();
         let mut mrs = vec![exe.get_ro_region()];
         for (r, b) in regions.iter().zip(bufs.iter_mut()) {
             let s: &mut [u8] = b.as_slice_mut();
@@ -509,6 +516,8 @@ pub fn run_env(
                 MemoryRegion::new(s as *const [u8], r.vaddr)
             });
         }
+        // The account data regions of a CPI case map the accounts' buffers.
+        crate::syscalls::cpi::data_regions(&mut invoke_context, &env.cpi, &mut mrs);
         let handler = invoke_context
             .transaction_context
             .access_violation_handler(true, true);
@@ -532,7 +541,7 @@ pub fn run_env(
             .memory_contexts
             .set_memory_context_abi_v1(MemoryContext::new(
                 BpfAllocator::new(heap_size),
-                vec![],
+                crate::syscalls::cpi::metadata(&env.cpi),
                 mapping,
             ))
             .expect("memory context");
@@ -563,6 +572,7 @@ pub fn run_env(
             ProgramResult::Err(e) => Err(e),
         };
         remaining_raw = invoke_context.get_remaining();
+        cpi = crate::syscalls::cpi::observe(&invoke_context, &env.cpi, &result);
         // deplete_cu_meter_on_vm_failure (rt/vm.rs:364-384)
         if matches!(&result, Err(e) if !matches!(e, EbpfError::SyscallError(_))) {
             let left = invoke_context.get_remaining();
@@ -579,6 +589,7 @@ pub fn run_env(
             .iter()
             .map(|m| m.as_bytes().to_vec())
             .collect();
+        crate::syscalls::cpi::note_logs(&logs);
     }
     VmRun {
         result,
@@ -589,6 +600,7 @@ pub fn run_env(
         return_data,
         mem: bufs.iter().map(|b| b.as_slice().to_vec()).collect(),
         trace,
+        cpi,
     }
 }
 

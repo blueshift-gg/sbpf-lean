@@ -174,6 +174,7 @@ fn same_outcome(a: &VmRun, b: &VmRun) -> bool {
         && a.return_data == b.return_data
         && a.mem == b.mem
         && a.logs == b.logs
+        && a.cpi == b.cpi
 }
 
 pub fn reference(prog: &Prog, case: &Case) -> Reference {
@@ -301,6 +302,7 @@ impl Model {
             json!({"vaddr": r.vaddr, "len": r.len, "writable": r.writable,
                    "data": hexser::encode(&r.data)})
         }));
+        regions.extend(crate::syscalls::cpi::model_regions(&case.env));
         let mut msg = json!({
             "text_id": prog.text_id,
             "vaddr": prog.vaddr,
@@ -349,7 +351,7 @@ fn vm_byte(prog: &Prog, case: &Case, run: &VmRun, addr: u64) -> Option<u8> {
             return Some(m[(addr - r.vaddr) as usize]);
         }
     }
-    None
+    crate::syscalls::cpi::vm_byte(&run.cpi, addr)
 }
 
 /// Memory ranges to report: everything for `full_mem`, else every maximal
@@ -483,6 +485,7 @@ pub fn compare(prog: &Prog, case: &Case, r: &Reference, m: &Value) -> Vec<String
                 }
             }
         }
+        d.extend(crate::syscalls::cpi::compare(&r.run.cpi, m));
         for (a, n) in check_ranges(prog, case, &r.run) {
             if (a..a + n).any(|x| !covered.contains(&x)) {
                 d.push(format!("mem: model did not report [{a:#x}, +{n})"));
