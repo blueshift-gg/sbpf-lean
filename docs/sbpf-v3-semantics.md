@@ -823,11 +823,11 @@ names by `decide`, and the difftest checks the list against the real loader
 | `sol_get_epoch_stake` | `0x5be92f4a` | §6.14 |
 | `sol_sha256`, `sol_keccak256`, `sol_blake3`, `sol_sha512` | `0x11f49d86`, `0xd7793abb`, `0x174c5122`, `0x9229cdcc` | §6.15 (group B) |
 | `sol_create_program_address`, `sol_try_find_program_address` | `0x9377323c`, `0x48504a38` | §6.15 (group B) |
-| `sol_secp256k1_recover` | `0x17e40350` | §6.15 (group C) |
-| `sol_curve_validate_point`, `sol_curve_group_op`, `sol_curve_multiscalar_mul` | `0xaa2607ca`, `0xdd1c41a6`, `0x60a40880` | §6.15 (group C) |
-| `sol_curve_decompress`, `sol_curve_pairing_map` | `0x080c98b0`, `0xf111a47e` | §6.15 (group C) |
-| `sol_alt_bn128_group_op`, `sol_alt_bn128_compression` | `0xae0c318b`, `0x334fd5ed` | §6.15 (group C) |
-| `sol_big_mod_exp`, `sol_poseidon` | `0x780e4c15`, `0xc4947c21` | §6.15 (group C) |
+| `sol_secp256k1_recover` | `0x17e40350` | §6.17 |
+| `sol_curve_validate_point`, `sol_curve_group_op`, `sol_curve_multiscalar_mul` | `0xaa2607ca`, `0xdd1c41a6`, `0x60a40880` | §6.17 |
+| `sol_curve_decompress`, `sol_curve_pairing_map` | `0x080c98b0`, `0xf111a47e` | §6.17 |
+| `sol_alt_bn128_group_op`, `sol_alt_bn128_compression` | `0xae0c318b`, `0x334fd5ed` | §6.17 |
+| `sol_big_mod_exp`, `sol_poseidon` | `0x780e4c15`, `0xc4947c21` | §6.17 |
 | `sol_invoke_signed_c`, `sol_invoke_signed_rust` | `0xa22b9c85`, `0xd7449092` | §6.15 (group D) |
 
 ### 6.2 Cost constants
@@ -1063,11 +1063,83 @@ difftest's generator never calls these syscalls.
 |---|---|---|
 | B | `Hash.lean` | `sol_sha256`, `sol_keccak256`, `sol_blake3`, `sol_sha512` |
 | B | `Pda.lean` | `sol_create_program_address`, `sol_try_find_program_address` |
-| C | `Curve.lean` | `sol_secp256k1_recover`, `sol_curve_validate_point`, `sol_curve_group_op`, `sol_curve_multiscalar_mul`, `sol_curve_decompress`, `sol_curve_pairing_map`, `sol_alt_bn128_group_op`, `sol_alt_bn128_compression`, `sol_big_mod_exp`, `sol_poseidon` |
+| C | `Curve.lean` | none: modelled, §6.17 (the bn254 pairing product, BLS12-381 and Poseidon through an oracle) |
 | D | `Cpi.lean` | `sol_invoke_signed_c`, `sol_invoke_signed_rust` |
 
 Group E (the program input, §4.5) adds no syscall; it gives `translate_mut!`'s touch
 the access-violation handler (§4.5.4).
+
+### 6.17 Curves and big integers (sys/lib.rs:911-2700; `Sbpf/Syscalls/Curve.lean`, `Sbpf/Syscalls/Curve/*.lean`)
+
+`all_enabled` turns on BLS12-381 (`enable_bls12_381_syscall`), the alt_bn128
+little-endian and G2 operations and `abort_on_invalid_curve` (fs/lib.rs:57-100), so an
+unknown curve id or operation is **always** a `SyscallError` (`InvalidAttribute`),
+before any charge; `r0 = 1` means only "the inputs are not valid". Every syscall
+charges once, except `sol_big_mod_exp` (two charges). Bit 7 of an id selects the other
+byte order: **big-endian** for the BLS12-381 curve ids (`5 | 0x80` …), **little-endian**
+for the alt_bn128 operations (`LE_FLAG`). Costs are `SVMTransactionExecutionCost::default`
+(rt/execution_budget.rs:207-262). All pointers are `u8` arrays (alignment 1) except the
+`BigModExpParams` and the Poseidon `VmSlice`s (alignment 8). "`translate_mut!` check"
+below is the mapping-only `translate_mut!` some syscalls do before computing ("for error
+compatibility"); a result is written through a second `translate_mut!` after a
+successful computation.
+
+| Syscall | Ids / ops | Cost | Translations, in order | Result |
+|---|---|---|---|---|
+| `sol_secp256k1_recover(hash, id, sig, res)` (911-977) | — | 25 000 | `translate_mut!` check res 64; hash 32; sig 64 | 0 and `x‖y` (BE), or 2 (id ≥ 4, also id > 255), 3 (bad signature) |
+| `sol_curve_validate_point(curve, pt)` (979-1115) | 0 Edwards, 1 Ristretto, 5/0x85 BLS G1, 6/0x86 BLS G2 | 159, 169, 1 565, 1 968 | pt 32 / 96 / 192 | 0 valid, 1 not |
+| `sol_curve_group_op(curve, op, l, r, res)` (1215-1707) | curves as above; op 0 add, 1 sub, 2 mul (l = 32-byte scalar) | Ed 473/475/2 177, Rist 521/519/2 208, G1 128/129/4 627, G2 203/204/8 255 | l, r; then res (point size) | 0 and the point, or 1 |
+| `sol_curve_multiscalar_mul(curve, s, p, n, res)` (1709-1826) | 0, 1 | `2 273 + 758(n-1)` / `2 303 + 788(n-1)` (saturating) | n > 512: `InvalidLength` **before the curve check**; scalars 32n; points 32n; res 32 | 0 and `Σ sᵢPᵢ` (identity for n = 0), or 1 |
+| `sol_curve_decompress(curve, pt, res)` (1117-1214) | 5/0x85, 6/0x86 only | 2 100, 3 050 | pt 48 / 96; res 96 / 192 | 0 and the point, or 1 |
+| `sol_curve_pairing_map(curve, n, g1, g2, res)` (1828-1910) | 4/0x84 only | `25 445 + 13 023(n-1)` | g1 96n; g2 192n; res 576 | 0 and the Gt element, or 1 (n > 8, bad point) |
+| `sol_alt_bn128_group_op(op, in, len, res)` (2126-2268) | 0 G1 add, 4 G2 add, 2 G1 mul, 6 G2 mul, 3 pairing (`\|0x80` LE); 1, 5 (sub) are unknown | 334, 535, 3 840, 15 670, pairing `36 364 + 12 121(len/192 - 1) + 85 + len + 32` | `translate_mut!` check res (64/128/64/128/32); input len | 0 and the result, or 1 |
+| `sol_alt_bn128_compression(op, in, len, res)` (2538-2700) | 0 G1 compress, 1 G1 decompress, 2 G2 compress, 3 G2 decompress (`\|0x80` LE) | `100 +` 30, 398, 86, 13 610 | `translate_mut!` check res (32/64/64/128); input len | 0 and the result, or 1 |
+| `sol_big_mod_exp(params, res)` (2368-2445) | — | 422, then the operation cost | params 48 (align 8); a length > 512: `InvalidLength`; exponent; **charge**; base; modulus; invalid modulus: `InvalidAttribute`; res `modulus_len` | 0 |
+| `sol_poseidon(params, endian, vals, n, res)` (2449-2510) | params 0; endian 0 BE, 1 LE | `61n² + 542` | params ≠ 0 or endian > 1: fail, no charge; n > 12: log `Poseidon hashing n sequences is not supported`, `InvalidLength`; `translate_mut!` check res 32; vals 16n (align 8); each input | 0 and the hash, or 1 |
+
+**big_mod_exp** (solana-big-mod-exp 4.0.0): numbers are **little-endian**; the modulus
+must be odd and > 1 (an empty one is invalid); the result is `base^exp mod m` padded to
+`modulus_len`. Operation cost (sys/lib.rs:2286-2366): `ℓ = max(base_len, modulus_len)`,
+`mc = ℓ²` (ℓ ≤ 64) or `ℓ²/4 + 96ℓ - 3072`; `oc = 15·mc` if the exponent is exactly 1
+(LE: first byte 1, rest 0) else `mc · max(adj, 75)` with `adj` the index of the
+exponent's highest set bit (for > 32 bytes: `8(len-32)` + that index in the top 32
+bytes); cost `⌈oc / 189⌉`. A cost above `u64::MAX` (impossible with lengths ≤ 512)
+drains the meter.
+
+**secp256k1** (libsecp256k1 0.7.2): the hash is reduced mod n (never `InvalidHash`);
+`r, s < n` (`parse_standard`; high s accepted); `r, s ≠ 0`; id bit 1 uses `x = r + n`,
+requiring `r < p - n`; `R` must exist with id bit 0 as y parity; `Q = r⁻¹(sR - mG) ≠ O`.
+
+**Curve25519** (curve25519-dalek 4.1.3): Edwards decoding takes `y` from the low 255
+bits **unreduced** and needs `(y²-1)/(dy²+1)` square (a sign bit on `x = 0` is
+accepted; no torsion check); Ristretto decoding is RFC 9496 (canonical, non-negative
+`s`; `t` non-negative, `y ≠ 0`); scalars must be canonical (`< ℓ`); results are
+re-encoded.
+
+**bn254** (solana-bn254 3.2.1, ark 0.5): field elements are 32-byte LE `< p` (BE
+inputs reverse each 32-byte field for G1, each 64-byte `Fp2` for G2); the `y` of an
+uncompressed point (the `x` of a compressed one; in `Fp2` its `c1`) carries flags in
+bits 7 (negative) and 6 (infinity) of its last byte: both set is an error, the set bit
+is removed before the `< p` check, infinity makes the point the identity. All-zero
+input is the identity; the identity is output as zeros. G1 add (BE ≤ 128 bytes,
+zero-padded; LE exactly 128) and G1 mul (BE ≤ 96, LE exactly 96; the scalar is any
+256-bit integer) check the curve equation; G2 add (exactly 256) checks only the curve
+equation; G2 mul (exactly 160) and the pairing (a multiple of 192) also check the G2
+subgroup. Compression parses with no check at all and sets the negative flag when
+`y > -y` (`Fp2` compares `c1` first); decompression picks the smaller root, the larger
+with the negative flag.
+
+**What is computed and what is an oracle.** The model computes all of the above
+concretely (`Sbpf/Syscalls/Curve/{Field,BigModExp,Secp256k1,Ed25519,Bn254}.lean`). Three
+primitives are an **oracle** (`CurveEnv.oracle`: answers keyed by primitive name and
+exact input bytes): the bn254 pairing product (after the model has checked the length
+and every point; zero pairs give 1 concretely), every BLS12-381 operation (validation,
+add, sub, mul, decompression, pairing: the whole crate function, input checks included)
+and the Poseidon hash (`hashv`, input checks included). Everything around them —
+dispatch, costs, translations, `r0`, writes, logs — is the model's. A missing answer
+reads as failure and is recorded (`CurveState.misses`, printed by `sbpf-run` as
+`curve_misses` with every status); the difftest answers the misses with the same crates
+(`conformance/src/syscalls/curve.rs`, `answer`) and reruns the case.
 
 ---
 
