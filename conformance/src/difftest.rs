@@ -332,6 +332,27 @@ impl Model {
     }
 }
 
+impl Model {
+    /// Send one raw request line and read the reply (input cases,
+    /// `crate::input`).
+    pub fn raw(&mut self, msg: &Value) -> Result<Value, String> {
+        let io = |e: std::io::Error| format!("sbpf-run: {e}");
+        serde_json::to_writer(&mut self.stdin, msg).map_err(|e| e.to_string())?;
+        self.stdin.write_all(b"\n").map_err(io)?;
+        self.stdin.flush().map_err(io)?;
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).map_err(io)?;
+        if line.is_empty() {
+            return Err("sbpf-run exited".into());
+        }
+        let v: Value = serde_json::from_str(&line).map_err(|e| format!("sbpf-run output: {e}"))?;
+        if let Some(e) = v.get("error").filter(|e| e.is_string()) {
+            return Err(format!("sbpf-run error: {e}"));
+        }
+        Ok(v)
+    }
+}
+
 impl Drop for Model {
     fn drop(&mut self) {
         let _ = self.child.kill();
