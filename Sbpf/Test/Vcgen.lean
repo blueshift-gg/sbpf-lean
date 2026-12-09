@@ -1,5 +1,4 @@
 import Sbpf.VcgenTac
-import Builtins.Generated.Program
 
 /-!
 # Tests of the VC generator
@@ -7,7 +6,7 @@ import Builtins.Generated.Program
 (a) a straight-line program with an empty `Annot`; (b) a counting loop with an
 invariant and a variant; (c) no vacuity: a wrong post for (a) and a wrong invariant
 for (b) make `vcgen_tac` fail; (d) a call to a separately verified callee through
-`Annot.calls`; (e) a 26-instruction snippet of the shipped `.so`; (f) a syscall (`sol_memset_`).
+`Annot.calls`; (e) a 26-instruction snippet of compiled code; (f) a syscall (`sol_memset_`).
 -/
 
 namespace Sbpf.Test.Vcgen
@@ -185,15 +184,15 @@ theorem caller_verified : Verified two 0 callerSpec :=
       rfl, by unfold callerSpec; decide, by decide⟩
     (fun _ _ => rfl)
 
-/-! ## (e) A snippet of the shipped `.so`
+/-! ## (e) A snippet of compiled code
 
-Slots 47–72 of `Builtins.Generated.text` (the harness wrapper of the first builtin,
-after its `sol_remaining_compute_units` call): it decodes how a float comparison
-came out and, on success, stores the CU delta in a stack slot. 26 instructions with
-two `lddw`, two 8-byte loads and an 8-byte store to the stack, and six branches. One
-instruction is changed: the `sol_set_return_data` syscall at slot 70 (local 23) is
-replaced by `ja +0`, because a function that sets return data is outside the ABI
-`Satisfies` proves (`AbiOk` keeps the return data).
+26 instructions of LLVM output, taken from the harness wrapper of a float comparison
+in solana-compiler-builtins (after its `sol_remaining_compute_units` call): it decodes
+how the comparison came out and, on success, stores the CU delta in a stack slot. Two
+`lddw`, two 8-byte loads and an 8-byte store to the stack, and six branches. One
+instruction is changed: the `sol_set_return_data` syscall at local 23 is replaced by
+`ja +0`, because a function that sets return data is outside the ABI `Satisfies`
+proves (`AbiOk` keeps the return data).
 
 ```
  0: r1 = r0                       14: r3 = *(u64 *)(r10 - 40)
@@ -337,21 +336,38 @@ example : True := by
 #guard Sbpf.verify cnt.text && Sbpf.verify sl.text && Sbpf.verify two.text && Sbpf.verify ms.text
 #guard Sbpf.verify snip.text
 
--- `snip` is slots 47–72 of the shipped text, except slot 70 (local 23), which is
--- `ja +0` instead of the `sol_set_return_data` call.
-#guard
-  let gen := Builtins.Generated.text
-  let ok := (List.range 26).all fun k =>
-    let mine := (List.range 8).map fun b => byteAt snip.text (8 * k + b)
-    let theirs := (List.range 8).map fun b => byteAt gen (8 * (47 + k) + b)
-    if k = 23 then mine == [0x05, 0, 0, 0, 0, 0, 0, 0] && theirs.head? == some 0x85
-    else mine == theirs
-  ok && snip.text.size = 26 * 8
+-- `snip` is the listing of (e), with `ja +0` at local 23.
+#guard (snip.text.toList == (assemble
+      [{ opc := 0xbf, dst := 1, src := 0, off := 0, imm := 0 },
+       { opc := 0x79, dst := 2, src := 10, off := -16, imm := 0 },
+       { opc := 0x57, dst := 9, src := 0, off := 0, imm := 255 },
+       { opc := 0x15, dst := 9, src := 0, off := 10, imm := 0 },
+       { opc := 0xb7, dst := 0, src := 0, off := 0, imm := 0 },
+       { opc := 0x15, dst := 9, src := 0, off := 11, imm := 2 },
+       { opc := 0x55, dst := 9, src := 0, off := 18, imm := 1 },
+       { opc := 0x18, dst := 3, src := 0, off := 0, imm := -1, immHi := 0x7fffffff },
+       { opc := 0x5f, dst := 2, src := 3, off := 0, imm := 0 },
+       { opc := 0x18, dst := 3, src := 0, off := 0, imm := 0, immHi := 0x7ff00000 },
+       { opc := 0x2d, dst := 2, src := 3, off := 4, imm := 0 },
+       { opc := 0x05, dst := 0, src := 0, off := 11, imm := 0 },
+       { opc := 0x79, dst := 3, src := 10, off := -40, imm := 0 },
+       { opc := 0xb7, dst := 0, src := 0, off := 0, imm := 0 },
+       { opc := 0x5d, dst := 2, src := 3, off := 8, imm := 0 },
+       { opc := 0x1f, dst := 6, src := 1, off := 0, imm := 0 },
+       { opc := 0x07, dst := 6, src := 0, off := 0, imm := -102 },
+       { opc := 0x7b, dst := 10, src := 6, off := -8, imm := 0 },
+       { opc := 0xbf, dst := 1, src := 10, off := 0, imm := 0 },
+       { opc := 0x07, dst := 1, src := 0, off := 0, imm := -8 },
+       { opc := 0xb7, dst := 2, src := 0, off := 0, imm := 8 },
+       { opc := 0x05, dst := 0, src := 0, off := 0, imm := 0 },
+       { opc := 0xb7, dst := 0, src := 0, off := 0, imm := 1 },
+       { opc := 0x95, dst := 0, src := 0, off := 0, imm := 0 }]).toList)
+#guard snip.text.size = 26 * 8
 
 /-! ## Entry slots by name
 
 `reduceClosedGetD` turns a closed `o.getD d` into its literal, so the entry slot can
-come from a name table such as `Builtins.Generated.entry`. -/
+come from a name table such as `entries` below (or one generated from an ELF's symbols). -/
 
 def entries : String → Option Nat
   | "add5" => some 3
