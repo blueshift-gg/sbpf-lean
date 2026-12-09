@@ -344,8 +344,9 @@ The interpreter does the following, in order:
 
 The registry holds the 42 syscalls of §6.1. In the model (`Sbpf/Syscalls/Basic.lean`,
 `syscallOfHash`) every one of them is known and modelled (§6.15); the model-only
-`Fault.unmodelled` (never a VM outcome) remains for an oracle answer the model was not
-given, so no registered hash is mistaken for an unknown one.
+`Fault.unmodelled` (never a VM outcome) remains for a cross-program invocation whose
+callee record (§6.18) is missing or disagrees, so no registered hash is mistaken for an
+unknown one.
 
 Notes:
 
@@ -672,7 +673,31 @@ account's key, `env.heapSize`, `env.input.metas`. `cu` is the meter when the VM 
   serialization. A callee's changes reach the caller through those fields and the data
   region, as the runtime's `update_caller_account` writes them.
 
-#### 4.5.8 Differential test (`conformance/src/input.rs`)
+#### 4.5.8 The instructions sysvar (txc/transaction.rs:407-459)
+
+`TransactionContext::push` runs before the program is serialized (`process_instruction`
+pushes, then `process_executable_chain` serializes), at every top-level instruction and
+every CPI. If the transaction has the instructions sysvar
+(`Sysvar1nstructions1111111111111111111111111`; `find_index_of_account`, the first
+account with that key), it borrows it mutably and
+
+1. fails with `InvalidAccountOwner` unless it is owned by `Sysvar1111111111111111111111111111111111111`;
+2. `store_current_index_checked` (solana-instructions-sysvar 4.0.0): fails with
+   `AccountDataTooSmall` if the data has fewer than 2 bytes, else writes the index of
+   the current **top-level** instruction (`next_top_level_instruction_index - 1`; a CPI
+   writes its top-level instruction's index) as a `u16` LE into the **last two bytes**.
+
+The rest of the data (the serialized instructions the transaction loader put there) is
+untouched. The program reads the sysvar like any account: as an instruction account its
+data is mapped directly (§4.5.3), so it sees the stored index; it can neither write the
+data nor change the owner or length (it does not own the account), so later pushes write
+the same bytes. In the model, `Input.push` (`Sbpf/Input.lean`, with `storeCurrentIndex`
+of `Sbpf/Env/Input.lean`) applies this to the instruction's transaction accounts with
+`Instruction.topIndex`; serialization, the run and `finish` see the pushed accounts, and a
+failure is the instruction's error before anything is serialized. `Cpi.push` applies the
+same step at a CPI (§6.18).
+
+#### 4.5.9 Differential test (`conformance/src/input.rs`)
 
 Each case: random transaction accounts (0 to 5 besides the loader and the program;
 data lengths 0, small, unaligned, 10240±1, up to 40000 and one of 10 MiB - 16; owned by
@@ -680,14 +705,19 @@ the program or not; executable; shared or not), up to 7 instruction accounts wit
 duplicates and random flags, 0 to 40 bytes of instruction data, and up to 6 stores
 (lamport transfers and changes, data length changes within and past the limits, owner
 changes, data stores within and past the data and the reserve, header bytes, random
-input addresses, memory syscalls). The reference runs the real serializer, `MemoryMapping::store` with
+input addresses, memory syscalls); in one case in six the transaction also has the
+instructions sysvar (data length 0 to 100, now and then owned by someone else), and the
+instruction is the first to eighth top-level one (the earlier ones pushed and popped
+first). The reference runs the real `push`, the real serializer, `MemoryMapping::store` with
 the real handler, `deserialize_parameters` and `pop`. Compared: the buffer, every
 region (vaddr, length, host mutability, payload, host offset, FNV of the bytes), the
 metadata, `r2`, how many stores succeeded, the regions after them and `resize_delta`
 (unless a store faulted) and the result (the error, or every account's lamports,
-owner, executable flag, data length and data hash). The stores also include memory syscalls run through their real bodies
+owner, executable flag, data length and data hash); or the push's error. The stores also include memory syscalls run through their real bodies
 (`sol_memcpy_`, `sol_memmove_`, `sol_memset_`, `sol_memcmp_`'s result) with destinations
-in the data, across its end, in the reserve and past it. 45 classes (`TARGETS`): each
+in the data, across its end, in the reserve and past it. 49 classes (`TARGETS`; the
+instructions sysvar as an instruction account of the first and of a later top-level
+instruction, and the push's two errors among them): each
 has a directed case, and the phase fails unless every one is covered by an agreeing
 case.
 `sbpf-difftest --input-only N` runs only this phase.
@@ -773,7 +803,7 @@ The program result is `Ok(r0)`. `r0 != 0` maps to an `InstructionError`
 
 §6.1-§6.9 cover the six syscalls our builtins use, §6.10-§6.11 the structure shared by
 all syscalls in the model, §6.12-§6.14 the runtime syscalls (group A), §6.15 the coverage
-of the registry and its oracles, §6.16 hashes and program addresses (group B), §6.17
+of the registry and its one oracle, §6.16 hashes and program addresses (group B), §6.17
 curves and big integers (group C), and §6.18 cross-program invocation (group D).
 
 ### 6.1 Hashes
@@ -1062,12 +1092,14 @@ address (load), return its stake (0 if unknown). Both come from the
 
 ### 6.15 Coverage of the registry
 
-Every registered syscall is modelled; none is `SyscallImpl.unmodelled` any more
-(`Fault.unmodelled` remains for an oracle the model was not given, below). Two parts are
-oracles rather than concrete Lean: the pairings, BLS12-381 and Poseidon of group C
-(`CurveEnv`, §6.17), and the callee of a cross-program invocation (`CpiEnv.callees`,
-§6.18), whose caller side is concrete. The differential test supplies each oracle from
-the real crate for the exact call, and the model checks what it can (§6.17, §6.18).
+Every registered syscall is modelled; none is `SyscallImpl.unmodelled` any more, and
+every syscall's mathematics is concrete Lean — the hashes (§6.16) and all of group C
+including the bn254 pairing, BLS12-381 and Poseidon (§6.17). The one oracle left is the
+**callee of a cross-program invocation** (`CpiEnv.callees`, §6.18): it is another program,
+so its behaviour is an input of the caller's run, not part of the caller's semantics. The
+caller side is concrete; the model checks the record's entry against it and fails as
+`Fault.unmodelled` if it is missing or disagrees. The differential test records the
+callee from a real run.
 
 | Group | Files | Section |
 |---|---|---|
@@ -1209,17 +1241,67 @@ subgroup. Compression parses with no check at all and sets the negative flag whe
 `y > -y` (`Fp2` compares `c1` first); decompression picks the smaller root, the larger
 with the negative flag.
 
-**What is computed and what is an oracle.** The model computes all of the above
-concretely (`Sbpf/Syscalls/Curve/{Field,BigModExp,Secp256k1,Ed25519,Bn254}.lean`). Three
-primitives are an **oracle** (`CurveEnv.oracle`: answers keyed by primitive name and
-exact input bytes): the bn254 pairing product (after the model has checked the length
-and every point; zero pairs give 1 concretely), every BLS12-381 operation (validation,
-add, sub, mul, decompression, pairing: the whole crate function, input checks included)
-and the Poseidon hash (`hashv`, input checks included). Everything around them —
-dispatch, costs, translations, `r0`, writes, logs — is the model's. A missing answer
-reads as failure and is recorded (`CurveState.misses`, printed by `sbpf-run` as
-`curve_misses` with every status); the difftest answers the misses with the same crates
-(`conformance/src/syscalls/curve.rs`, `answer`) and reruns the case.
+**bn254 pairing** (`Bn254.pairing`, `Sbpf/Syscalls/Curve/Pairing.lean`): the result is
+1 if the product of the pairings of the pairs is 1 in `F_p¹²` (no pairs: 1), else 0, as a
+32-byte integer in the call's byte order. Only "is the product 1" is observable, so the
+model need not reproduce ark's optimal ate pairing value: it computes the ate pairing with
+loop `t - 1 = 6u²` (Miller loop on the twist, lines evaluated through the D-type untwist,
+exact final exponentiation `(p¹² - 1) / r`). Both are non-degenerate bilinear maps
+`G1 × G2 → μ_r`, hence powers of each other by an exponent prime to `r`, so a product is 1
+under one exactly when it is under the other (non-degeneracy: `e(G1, G2) ≠ 1`, pinned in
+`Sbpf/Test/Curve.lean`). Identity points contribute 1.
+
+**BLS12-381** (solana-bls12-381-syscall 0.1.1, blstrs 0.7.1, blst 0.3.17;
+`Sbpf/Syscalls/Curve/Bls12381.lean`). The crate works on the Zcash big-endian encoding
+(48-byte elements, a G2 coordinate as `c1 ‖ c0`); the little-endian ids (5, 6, 4) reverse
+every 48-byte element and put `c0` before `c1`, inputs and outputs alike.
+
+- *Uncompressed point* (`to_affine_subgroup_unchecked`): the first BE byte must carry
+  neither the compression (`0x80`) nor the sign (`0x20`) flag; with the infinity flag
+  (`0x40`) every other bit must be 0 (the identity); otherwise `x`, `y` (each element
+  `< p`) must be on the curve, and in G1 `x = 0` (the points `(0, ±2)`) is rejected. All
+  zeros is **invalid** (not on the curve). `to_affine` adds the subgroup check (blst's
+  endomorphism tests, equivalent on the curve to `r·P = O`; the identity passes).
+- *validate* = `to_affine`; *add*, *sub* use `to_affine_subgroup_unchecked` (points
+  outside the subgroup are accepted and added with the group law); *mul* uses
+  `to_affine`, then the scalar: 32 bytes in the call's byte order, `< r` (0 allowed).
+- *decompress* (`blst_p{1,2}_uncompress`, then the subgroup check): the compression flag
+  is required; the infinity flag needs every other bit 0; `x` is the low 381 bits (the
+  flag bits cleared), every element `< p`; `y = √(x³ + b)` must exist, and is negated
+  unless its `sgn0` (`y > (p-1)/2`; in `F_p²` that of `c1`, or `c0` if `c1 = 0`) equals
+  the `0x20` flag; G1 rejects `x = 0`.
+- Outputs (`to_uncompressed`): the identity is `0x40` and zeros, else `x ‖ y`.
+- *pairing map* (`n ≤ 8`, else 1; every point fully checked; no pairs: the identity):
+  `Bls12::multi_miller_loop` then `final_exponentiation`. blst's Miller loop runs over
+  `|z|` and conjugates (`z` is negative), and its final exponentiation raises to
+  `3 (p¹² - 1) / r`, so the value is `conj(f_{|z|,Q}(P) ^ (3 (p¹² - 1) / r))` with the
+  M-type untwist (`ξ = 1 + u`). It is written as blst's `fp12` (`c0.c0.c0, c0.c0.c1,
+  c0.c1.c0, …, c1.c2.c1`, each `F_p` 48 bytes LE); big-endian reverses all 576 bytes.
+
+**Poseidon** (solana-poseidon 4.0.0 `hashv`, light-poseidon 0.4.0 `new_circom`;
+`Sbpf/Syscalls/Curve/Poseidon.lean`): the circom Poseidon over the bn254 scalar field,
+`x⁵`, width `t = n + 1` (2…13), 8 full rounds and `R_P = 56, 57, 56, 60, 60, 63, 64,
+63, 60, 66, 60, 65` partial rounds, state `0 ‖ inputs`, the hash is the first element.
+The round constants and MDS matrices are **generated** by the procedure light-poseidon's
+tables come from (`generate_parameters_grain.sage 1 0 254 t 8 R_P r`: the Grain LFSR,
+rejection-sampled 254-bit constants, a Cauchy matrix `1 / (xᵢ + yⱼ)`), not embedded; for
+these widths the script's resampling never triggers, and the generated tables equal the
+crate's (every width is difftested, `nK-ok`). Checks: `n ≥ 1`; every input exactly 32
+bytes, `< r` in the call's byte order. The hash is written in the same byte order.
+
+**Differential test** (`conformance/src/syscalls/curve.rs`): every case runs the model
+with nothing supplied (`CurveEnv` is empty). Besides each curve / operation / byte order
+with its result, the translations and the budgets, the classes cover the edge inputs,
+judged on the input bytes: BLS uncompressed points that are the identity, all zeros,
+flagged, non-canonical, `x = 0`, off the curve or outside the subgroup (validate); add /
+sub with an identity, a left identity in sub, a point outside the subgroup, `P + P`,
+`P - P`; mul with a point outside the subgroup or a scalar `≥ r`; compressed points
+without the compression flag, a bad infinity encoding, non-canonical, `x = 0`, off the
+curve or outside the subgroup; pairing maps with 8 pairs, an identity, a point outside
+the subgroup; bn254 pairings with an identity and with 4-6 pairs; Poseidon with every
+width 1-12, a wrong input length, an input equal to the modulus and one equal to
+`modulus - 1`. Generated programs call BLS12-381, both pairings and Poseidon of every
+width too.
 
 ### 6.18 Cross-program invocation (rt/cpi.rs, sys/cpi.rs; `Sbpf/Syscalls/Cpi.lean`)
 
@@ -1346,8 +1428,11 @@ holds them, the header fields being the program's view), so data written or grow
 through the access-violation handler before the call reaches the callee; `resize_delta`
 is `sys.input.resizeDelta`, updated by the handler, by the caller-side
 `set_data_length` and by the callee's length changes; and the replaced regions keep the
-invariant (length = data length, the bytes a later growth exposes are zero). Not
-modelled: the instructions sysvar (`push` updates it if present).
+invariant (length = data length, the bytes a later growth exposes are zero). `push` also
+updates the instructions sysvar if the transaction has it (§4.5.8): the same owner and
+length checks as the top-level push, and the same index written again (the top-level push
+stored it and the program can change neither the sysvar's owner, length nor data), so
+it never changes the data.
 
 **Differential test** (`conformance/src/syscalls/cpi.rs`): the callee is a real builtin
 (`Callee`, registered in the mock `InvokeContext`'s program cache, and for self-invocation
