@@ -1,0 +1,42 @@
+{
+  "name": "focus-return-data-len-1025",
+  "note": "Review fix round 1 anchor: sol_set_return_data with length 1025 fails after its charge.",
+  "text": "18010000000000000000000004000000b70200000104000085000000ebd326a29500000000000000",
+  "rodata": "",
+  "entry": 0,
+  "cu": 10000,
+  "regs": [
+    0,
+    17179869184,
+    17179869200,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    8589938688
+  ],
+  "regions": [
+    {
+      "vaddr": 8589934592,
+      "len": 8192,
+      "writable": true,
+      "data": ""
+    },
+    {
+      "vaddr": 12884901888,
+      "len": 64,
+      "writable": true,
+      "data": ""
+    },
+    {
+      "vaddr": 17179869184,
+      "len": 32,
+      "writable": true,
+      "data": ""
+    }
+  ],
+  "full_mem": true
+}

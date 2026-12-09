@@ -1,0 +1,30 @@
+{
+  "name": "alu32-neg32-zext",
+  "note": "ALU32 extension anchor: neg32 zero-extends its 32-bit result (solana-sbpf 0.23.0, V3). Results (high halves of the inputs 0xdeadbeef / 0x12345678): imm 0x7fffffff,0x0 -> 0x80000001; imm 0x80000000,0x0 -> 0x80000000; imm 0xffffffff,0x0 -> 0x1",
+  "text": "18010000ffffff7f00000000efbeadde84010000000000007b1af8ff00000000180300000100008000000000000000005d31100000000000180100000000008000000000efbeadde84010000000000007b1af0ff00000000180300000000008000000000000000005d3109000000000018010000ffffffff00000000efbeadde84010000000000007b1ae8ff00000000180300000100000000000000000000005d31020000000000bf100000000000009500000000000000b7090000000000003f900000000000009500000000000000",
+  "rodata": "",
+  "entry": 0,
+  "cu": 1000,
+  "regs": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    8589938688
+  ],
+  "regions": [
+    {
+      "vaddr": 8589934592,
+      "len": 8192,
+      "writable": true,
+      "data": ""
+    }
+  ],
+  "full_mem": true
+}

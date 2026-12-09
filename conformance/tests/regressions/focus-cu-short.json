@@ -1,0 +1,42 @@
+{
+  "name": "focus-cu-short",
+  "note": "Review focus anchor: one CU short, the exit faults cuExceeded.",
+  "text": "b7000000010000009500000000000000",
+  "rodata": "",
+  "entry": 0,
+  "cu": 1,
+  "regs": [
+    0,
+    17179869184,
+    17179869200,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    8589938688
+  ],
+  "regions": [
+    {
+      "vaddr": 8589934592,
+      "len": 8192,
+      "writable": true,
+      "data": ""
+    },
+    {
+      "vaddr": 12884901888,
+      "len": 64,
+      "writable": true,
+      "data": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "vaddr": 17179869184,
+      "len": 32,
+      "writable": true,
+      "data": "00000000000000001000000000000000abababababababababababababababab"
+    }
+  ],
+  "full_mem": true
+}

@@ -1,0 +1,48 @@
+{
+  "name": "focus-straddle-into-readonly",
+  "note": "Review focus anchor: a 2-byte store straddling a writable input region into an adjacent read-only one.",
+  "text": "180100001f00000000000000040000006a010000341200009500000000000000",
+  "rodata": "",
+  "entry": 0,
+  "cu": 100,
+  "regs": [
+    0,
+    17179869184,
+    17179869200,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    8589938688
+  ],
+  "regions": [
+    {
+      "vaddr": 8589934592,
+      "len": 8192,
+      "writable": true,
+      "data": ""
+    },
+    {
+      "vaddr": 12884901888,
+      "len": 64,
+      "writable": true,
+      "data": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "vaddr": 17179869184,
+      "len": 32,
+      "writable": true,
+      "data": "00000000000000001000000000000000abababababababababababababababab"
+    },
+    {
+      "vaddr": 17179869216,
+      "len": 16,
+      "writable": false,
+      "data": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    }
+  ],
+  "full_mem": true
+}

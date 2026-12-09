@@ -1,0 +1,42 @@
+{
+  "name": "focus-straddle-stack-end",
+  "note": "Review focus anchor: an 8-byte load 4 bytes before the end of the stack region.",
+  "text": "18010000fc1f0000000000000200000079100000000000009500000000000000",
+  "rodata": "",
+  "entry": 0,
+  "cu": 100,
+  "regs": [
+    0,
+    17179869184,
+    17179869200,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    8589938688
+  ],
+  "regions": [
+    {
+      "vaddr": 8589934592,
+      "len": 8192,
+      "writable": true,
+      "data": ""
+    },
+    {
+      "vaddr": 12884901888,
+      "len": 64,
+      "writable": true,
+      "data": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "vaddr": 17179869184,
+      "len": 32,
+      "writable": true,
+      "data": "00000000000000001000000000000000abababababababababababababababab"
+    }
+  ],
+  "full_mem": true
+}

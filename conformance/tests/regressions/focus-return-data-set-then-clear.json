@@ -1,0 +1,42 @@
+{
+  "name": "focus-return-data-set-then-clear",
+  "note": "Review fix round 1 anchor: set 16 bytes of return data, then clear it with length 0.",
+  "text": "18010000000000000000000004000000b70200001000000085000000ebd326a2b70200000000000085000000ebd326a29500000000000000",
+  "rodata": "",
+  "entry": 0,
+  "cu": 10000,
+  "regs": [
+    0,
+    17179869184,
+    17179869200,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    8589938688
+  ],
+  "regions": [
+    {
+      "vaddr": 8589934592,
+      "len": 8192,
+      "writable": true,
+      "data": ""
+    },
+    {
+      "vaddr": 12884901888,
+      "len": 64,
+      "writable": true,
+      "data": ""
+    },
+    {
+      "vaddr": 17179869184,
+      "len": 32,
+      "writable": true,
+      "data": ""
+    }
+  ],
+  "full_mem": true
+}

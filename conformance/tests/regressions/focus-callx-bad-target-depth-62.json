@@ -1,0 +1,42 @@
+{
+  "name": "focus-callx-bad-target-depth-62",
+  "note": "Review fix round 1 anchor: callx to an invalid target after 62 nested calls; the frame push comes before the target check, so the expected fault is invalidCall.",
+  "text": "b70100003e000000150103000000000007010000ffffffff85100000fdffffff9500000000000000180900000000000000000000000000008d090000000000009500000000000000",
+  "rodata": "",
+  "entry": 0,
+  "cu": 10000,
+  "regs": [
+    0,
+    17179869184,
+    17179869200,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    8589938688
+  ],
+  "regions": [
+    {
+      "vaddr": 8589934592,
+      "len": 8192,
+      "writable": true,
+      "data": ""
+    },
+    {
+      "vaddr": 12884901888,
+      "len": 64,
+      "writable": true,
+      "data": ""
+    },
+    {
+      "vaddr": 17179869184,
+      "len": 32,
+      "writable": true,
+      "data": ""
+    }
+  ],
+  "full_mem": true
+}

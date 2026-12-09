@@ -1,0 +1,37 @@
+[package]
+name = "sbpf-lean-conformance"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Differential test of the Lean sBPF v3 model (sbpf-run) against solana-sbpf 0.23.0 and the agave 4.3 syscalls"
+
+# Standalone: not a member of any enclosing workspace.
+[workspace]
+
+[lib]
+name = "sbpf_lean_conformance"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sbpf-difftest"
+path = "src/bin/sbpf-difftest.rs"
+
+[dependencies]
+# The reference VM and runtime, pinned to the versions Mollusk 0.16.0 runs
+# (docs/sbpf-v3-semantics.md §1).
+solana-sbpf = "=0.23.0"
+solana-program-runtime = { version = "=4.3.0", features = ["agave-unstable-api", "dev-context-only-utils"] }
+solana-syscalls = { version = "=4.3.0", features = ["agave-unstable-api"] }
+solana-svm-feature-set = { version = "=4.3.0", features = ["agave-unstable-api"] }
+solana-svm-callback = { version = "=4.3.0", features = ["agave-unstable-api"] }
+solana-svm-log-collector = { version = "=4.3.0", features = ["agave-unstable-api"] }
+solana-transaction-context = { version = "=4.3.0", features = ["agave-unstable-api"] }
+solana-account = "4.5.0"
+solana-pubkey = "4.3.0"
+solana-sdk-ids = "3.1.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+debug = 1

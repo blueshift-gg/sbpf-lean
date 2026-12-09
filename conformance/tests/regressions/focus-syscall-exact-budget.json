@@ -1,0 +1,48 @@
+{
+  "name": "focus-syscall-exact-budget",
+  "note": "Review focus anchor: sol_memcpy_'s charge leaves exactly 1 CU for the exit.",
+  "text": "1801000000001000000000000400000018020000102710000000000004000000b70300001027000085000000a3c47c719500000000000000",
+  "rodata": "",
+  "entry": 0,
+  "cu": 45,
+  "regs": [
+    0,
+    17179869184,
+    17179869200,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    8589938688
+  ],
+  "regions": [
+    {
+      "vaddr": 8589934592,
+      "len": 8192,
+      "writable": true,
+      "data": ""
+    },
+    {
+      "vaddr": 12884901888,
+      "len": 64,
+      "writable": true,
+      "data": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "vaddr": 17179869184,
+      "len": 32,
+      "writable": true,
+      "data": "00000000000000001000000000000000abababababababababababababababab"
+    },
+    {
+      "vaddr": 17180917760,
+      "len": 20000,
+      "writable": true,
+      "data": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    }
+  ],
+  "full_mem": true
+}
