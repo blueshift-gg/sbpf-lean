@@ -28,7 +28,7 @@ solana-svm-callback = { version = "=4.3.0", features = ["agave-unstable-api"] }
 solana-svm-log-collector = { version = "=4.3.0", features = ["agave-unstable-api"] }
 solana-transaction-context = { version = "=4.3.0", features = ["agave-unstable-api"] }
 solana-account = "4.5.0"
-solana-pubkey = "4.3.0"
+solana-pubkey = { version = "4.3.0", features = ["curve25519"] }
 solana-sdk-ids = "3.1.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
