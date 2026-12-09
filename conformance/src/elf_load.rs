@@ -12,6 +12,8 @@
 //! is skipped and counted.
 //!
 //! Coverage: every outcome kind in `KINDS` must be reached by an agreeing case.
+//! A directed ELF per kind (`directed`) runs before the generated ones and must
+//! reach its own kind, so the gate holds for every seed.
 
 use std::{
     collections::BTreeMap,
@@ -344,6 +346,84 @@ fn mutate_text(rng: &mut Rng, text: &mut [u8]) {
     }
 }
 
+/// One instruction slot.
+fn slot(opc: u8, regs: u8, off: i16, imm: i32) -> [u8; 8] {
+    let mut b = [0u8; 8];
+    b[0] = opc;
+    b[1] = regs;
+    b[2..4].copy_from_slice(&off.to_le_bytes());
+    b[4..8].copy_from_slice(&imm.to_le_bytes());
+    b
+}
+
+/// The directed case for outcome kind `k` (every kind of `KINDS`): an ELF
+/// constructed to reach it whatever the seed (`rng` only fills data).
+pub fn directed(rng: &mut Rng, k: &str) -> Vec<u8> {
+    let mov = slot(0xb7, 0, 0, rng.below(100) as i32);
+    let exit = slot(0x95, 0, 0, 0);
+    let prog = |slots: &[[u8; 8]]| -> Vec<u8> { slots.concat() };
+    let n = 8 * (1 + rng.below(4) as usize);
+    let ro = rng.bytes(n);
+    let far = 5 + rng.below(9) as i16;
+    let plain = |rng: &mut Rng, text: Vec<u8>| build(rng, &text, &[], 0, 0);
+    match k {
+        "ok" => plain(rng, prog(&[mov, exit])),
+        "ok-rodata" => build(rng, &prog(&[mov, exit]), &ro, 0, 0),
+        "ok-hostoff8" => {
+            // one extra (null) program header moves the rodata to file offset
+            // 64 + 3 * 56 = 232 = 8 mod 16
+            let mut e = build(rng, &prog(&[mov, exit]), &ro, 0, 1);
+            let o = EHDR + 2 * PHDR;
+            e[o..o + PHDR].fill(0);
+            e
+        }
+        "load: InvalidProgramHeader" => {
+            // the text segment runs past the end of the file
+            let mut e = plain(rng, prog(&[mov, exit]));
+            e.truncate(e.len() - 8);
+            e
+        }
+        "load: UnsupportedSBPFVersion" => {
+            let mut e = plain(rng, prog(&[mov, exit]));
+            put(&mut e, 48, 4, rng.pick(&[4u64, 5, 0x100]));
+            e
+        }
+        "load: ValueOutOfBounds" => {
+            // shorter than the file header
+            let mut e = plain(rng, prog(&[mov, exit]));
+            e.truncate(rng.below(52) as usize);
+            e
+        }
+        "load: FailedToParse" => {
+            // the bytecode header without PF_X
+            let mut e = plain(rng, prog(&[mov, exit]));
+            put(&mut e, EHDR + 4, 4, 4);
+            e
+        }
+        "verify: DivisionByZero" => plain(rng, prog(&[slot(0x37, 0, 0, 0), exit])),
+        "verify: UnsupportedLEBEArgument" => plain(rng, prog(&[slot(0xd4, 0, 0, 8), exit])),
+        "verify: LDDWCannotBeLast" => plain(rng, prog(&[mov, slot(0x18, 0, 0, 1)])),
+        "verify: IncompleteLDDW" => plain(rng, prog(&[slot(0x18, 0, 0, 1), mov, exit])),
+        "verify: JumpOutOfCode" => plain(rng, prog(&[slot(0x05, 0, far, 0), exit])),
+        "verify: JumpToMiddleOfLDDW" => plain(
+            rng,
+            prog(&[
+                slot(0x05, 0, 1, 0),
+                slot(0x18, 0, 0, 1),
+                slot(0, 0, 0, 0),
+                exit,
+            ]),
+        ),
+        "verify: InvalidSourceRegister" => plain(rng, prog(&[slot(0xbf, 0xb0, 0, 0), exit])),
+        "verify: CannotWriteR10" => plain(rng, prog(&[slot(0xb7, 10, 0, 1), exit])),
+        "verify: InvalidDestinationRegister" => plain(rng, prog(&[slot(0xb7, 11, 0, 1), exit])),
+        "verify: UnknownOpCode" => plain(rng, prog(&[slot(0x8e, 0, 0, 0), exit])),
+        "verify: ShiftWithOverflow" => plain(rng, prog(&[slot(0x67, 0, 0, 64), exit])),
+        "verify: InvalidRegister" => plain(rng, prog(&[slot(0x8d, 11, 0, 0), exit])),
+        _ => panic!("no directed ELF for {k}"),
+    }
+}
+
 /// Generated case `index` of `seed`: the ELF and a label of what was done.
 pub fn case(seed: u64, index: u64, loaders: &Loaders) -> (Vec<u8>, String) {
     let mut rng = Rng::new(seed ^ index.wrapping_mul(0x2545_f491_4f6c_dd1d) ^ 0xe1f);
@@ -586,6 +666,24 @@ pub fn random(sbpf_run: &Path, cases: u64, seed: u64, jobs: usize) -> Stats {
                 let mut s = Stats::default();
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if (i as usize) < KINDS.len() {
+                        // the directed case of kind `i` first
+                        let k = KINDS[i as usize];
+                        let mut rng = Rng::new(seed ^ i.wrapping_mul(0x9e37_79b9) ^ 0xd1e);
+                        let elf = directed(&mut rng, k);
+                        *s.labels.entry("directed".into()).or_default() += 1;
+                        let before = s.kinds.get(k).copied().unwrap_or(0);
+                        if s.check(&mut m, &loaders, &format!("elf s{seed}-directed {k}"), &elf)
+                            && s.kinds.get(k).copied().unwrap_or(0) == before
+                        {
+                            s.errors.push(format!(
+                                "elf s{seed}-directed {k}: reached {}",
+                                kind(&reference(&elf, &loaders))
+                            ));
+                        }
+                        continue;
+                    }
+                    let i = i - KINDS.len() as u64;
                     if i >= cases {
                         break;
                     }

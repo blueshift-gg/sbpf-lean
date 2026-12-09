@@ -335,6 +335,7 @@ fn sweep_data(s: &mut SweepCtx, c: &str, class: &str) -> Result<(), String> {
     let n: u64 = match (c, class) {
         ("no-fields", _) => 0,
         ("many-fields", _) => 3 + s.rng.below(3),
+        ("empty-field" | "field-oob", _) => 1 + s.rng.below(3),
         (_, "over-budget-fields" | "over-budget-bytes") => 1 + s.rng.below(3),
         _ => s.rng.below(4),
     };
