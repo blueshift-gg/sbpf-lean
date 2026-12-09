@@ -342,6 +342,11 @@ The interpreter does the following, in order:
 3. If neither step resolved the call, fault `UnsupportedInstruction`. This covers an
    unknown hash with `src=0`, an out-of-range target with `src=1`, and any `src ∉ {0,1}`.
 
+The registry holds the 42 syscalls of §6.1. In the model (`Sbpf/Syscalls/Basic.lean`,
+`syscallOfHash`) every one of them is known; one whose model is not written yet faults
+with the model-only `Fault.unmodelled` (never a VM outcome, §6.15), so no registered
+hash is mistaken for an unknown one.
+
 Notes:
 
 - The verifier does not check `call imm` at all (sbpf/verifier.rs:401). Bad calls fault
@@ -560,7 +565,11 @@ The program result is `Ok(r0)`. `r0 != 0` maps to an `InstructionError`
 
 ---
 
-## 6. Syscalls used by our builtins
+## 6. Syscalls
+
+§6.1-§6.9 cover the six syscalls our builtins use, §6.10-§6.11 the structure shared by
+all syscalls in the model, §6.12-§6.14 the runtime syscalls (group A), and §6.15 what is
+not modelled yet.
 
 ### 6.1 Hashes
 
@@ -581,6 +590,48 @@ immediates present in our `.so`**.
 | (ref) `sol_log_` | `0x207559bd` | | | |
 
 The encoding is `85 00 00 00 <hash LE>`: opc `0x85`, `src=0`, `dst=0`, `off=0`.
+
+**The whole registry.** `create_program_runtime_environment` (sys/lib.rs:313-556) with
+`SVMFeatureSet::all_enabled()` and `reject_deployment_of_broken_elfs = false` registers
+**42** syscalls. `sol_get_fees_sysvar` is gated on `!disable_fees_sysvar` and
+`disable_fees_sysvar` is on (fs/lib.rs:68), so it is **not** registered and its hash is
+unknown (`UnsupportedInstruction`). `sol_alloc_free_` is gated on
+`!reject_deployment_of_broken_elfs` and is registered. The model's `Syscall` has one
+constructor per registered syscall; `Sbpf/Test/Syscalls.lean` checks the hashes of the
+names by `decide`, and the difftest checks the list against the real loader
+(`conformance/src/syscalls/mod.rs`, `registry_matches`).
+
+| Syscall | Hash | Model |
+|---|---|---|
+| `abort` | `0xb6fc1a11` | §6.13 |
+| `sol_panic_` | `0x686093bb` | §6.13 |
+| `sol_log_` | `0x207559bd` | §6.12 |
+| `sol_log_64_` | `0x5c2a3178` | §6.12 |
+| `sol_log_pubkey` | `0x7ef088ca` | §6.12 |
+| `sol_log_compute_units_` | `0x52ba5096` | §6.12 |
+| `sol_log_data` | `0x7317b434` | §6.12 |
+| `sol_memcpy_`, `sol_memmove_`, `sol_memset_`, `sol_memcmp_` | above | §6.3-§6.6 |
+| `sol_remaining_compute_units` | `0xedef5aee` | §6.7 |
+| `sol_set_return_data` | `0xa226d3eb` | §6.8 |
+| `sol_get_return_data` | `0x5d2245e4` | §6.13 |
+| `sol_get_stack_height` | `0x85532d94` | §6.13 |
+| `sol_alloc_free_` | `0x83f00e8f` | §6.13 |
+| `sol_get_processed_sibling_instruction` | `0xadb8efc8` | §6.13 |
+| `sol_get_clock_sysvar` | `0xd56b5fe9` | §6.14 |
+| `sol_get_epoch_schedule_sysvar` | `0x23a29a61` | §6.14 |
+| `sol_get_rent_sysvar` | `0xbf7188f6` | §6.14 |
+| `sol_get_last_restart_slot` | `0x188a0031` | §6.14 |
+| `sol_get_epoch_rewards_sysvar` | `0xfdba2b3b` | §6.14 |
+| `sol_get_sysvar` | `0x13c1b505` | §6.14 |
+| `sol_get_epoch_stake` | `0x5be92f4a` | §6.14 |
+| `sol_sha256`, `sol_keccak256`, `sol_blake3`, `sol_sha512` | `0x11f49d86`, `0xd7793abb`, `0x174c5122`, `0x9229cdcc` | §6.15 (group B) |
+| `sol_create_program_address`, `sol_try_find_program_address` | `0x9377323c`, `0x48504a38` | §6.15 (group B) |
+| `sol_secp256k1_recover` | `0x17e40350` | §6.15 (group C) |
+| `sol_curve_validate_point`, `sol_curve_group_op`, `sol_curve_multiscalar_mul` | `0xaa2607ca`, `0xdd1c41a6`, `0x60a40880` | §6.15 (group C) |
+| `sol_curve_decompress`, `sol_curve_pairing_map` | `0x080c98b0`, `0xf111a47e` | §6.15 (group C) |
+| `sol_alt_bn128_group_op`, `sol_alt_bn128_compression` | `0xae0c318b`, `0x334fd5ed` | §6.15 (group C) |
+| `sol_big_mod_exp`, `sol_poseidon` | `0x780e4c15`, `0xc4947c21` | §6.15 (group C) |
+| `sol_invoke_signed_c`, `sol_invoke_signed_rust` | `0xa22b9c85`, `0xd7449092` | §6.15 (group D) |
 
 ### 6.2 Cost constants
 
@@ -628,13 +679,14 @@ range within a single region. It fills with `c as u8`, the low byte of r2. With
    The u128 fast path picks the lowest differing byte, which is identical
    (sys/mem_ops.rs:178-203).
 4. **Output.** The result is written as a little-endian **i32 (4 bytes)** at
-   `result_ptr`. The pointer must be mapped and writable, and **4-byte aligned on the
-   host** when `check_aligned`, which is true for all non-deprecated loaders
-   (rt/invoke_context.rs:800-810; rt/memory.rs:29-43). Stack, heap and input host
-   buffers are `AlignedMemory<16>` whose regions start at multiples of 2^32, so this is
-   equivalent to `result_ptr % 4 == 0`. That equivalence is derived, not stated in
-   source. A misaligned pointer fails with `MemoryTranslationError::UnalignedPointer`.
-   The output is written even when `n = 0`.
+   `result_ptr`, through `translate_mut!` (§6.11). The pointer must be mapped and
+   writable, and **4-byte aligned on the host** when `check_aligned`, which is true for
+   all non-deprecated loaders (rt/invoke_context.rs:800-810; rt/memory.rs:29-43): the
+   model checks `(hostOff + (result_ptr - region start)) % 4 = 0` (§6.11). Stack, heap
+   and input host buffers are `AlignedMemory<16>` (`hostOff = 0`), so there this is
+   `result_ptr % 4 == 0` for regions at multiples of 2^32. A misaligned pointer fails
+   with `MemoryTranslationError::UnalignedPointer`. The output is written even when
+   `n = 0`.
 5. Returns `r0 = 0`. The comparison result is **not** returned in r0.
 
 ### 6.7 `sol_remaining_compute_units()` (sys/lib.rs:2522-2539)
@@ -648,7 +700,9 @@ The cost is 100. It returns the remaining CUs after that charge, as described in
    `ReturnDataTooLarge`.
 3. If `len == 0`, the return data becomes empty and there are no memory checks.
    Otherwise it translates `addr[0..len]` as a load and copies it.
-4. It replaces the transaction's return data with `(program_id, data)`, then returns 0.
+4. It replaces the transaction's return data with `(program_id, data)` (the program id
+   is the current instruction's, `Env.programId`; in the model `State.returnData` and
+   `State.sys.returnProgram`), then returns 0. This happens for `len == 0` too.
 
 ### 6.9 Translation rules shared by all syscalls (rt/memory.rs:63-124)
 
@@ -660,6 +714,159 @@ The cost is 100. It returns the remaining CUs after that charge, as described in
   `i32`.
 
 Errors are `SyscallError`s, so they do not deplete CUs (§5.4).
+
+### 6.10 The syscall model: environment, monad, log (`Sbpf/Syscalls/Basic.lean`, `Sbpf/Env.lean`)
+
+**Execution.** A syscall's body is `SysM Unit = StateT State (Except SysErr)`. A failure
+is `SysErr.fail t`, a `SyscallError` with `t` the state **at the failure point**, or
+`SysErr.unmodelled`. Of `t` only the meter and the log survive (the runtime discards a
+failed instruction's memory and return data), and the meter matters because several
+syscalls charge in **stages** (e.g. `sol_log_data`, `sol_get_return_data`): the CU the
+runtime reports after a `SyscallError` is the meter after the charges made before the
+failure (`Sbpf.cuAfterFault` reads it from the failed run). `consume n` is
+`ComputeMeter::consume_checked` (rt/invoke_context.rs:200-209): with fewer than `n`
+units left the meter is set to **0** (`saturating_sub`) and the syscall fails with
+`ComputationalBudgetExceeded`; otherwise `n` is subtracted.
+
+**Environment.** `State.env : Env` is what the runtime provides and never changes during
+a run: the program id, the stack height (`get_stack_height()`), the log collector's byte
+limit, the allocator's heap size, and per syscall group a sub-structure
+(`Sbpf/Env/<Group>.lean`): for the runtime group the sysvar cache (the sysvars' raw
+account data), the epoch stakes and the instruction trace (§6.13-§6.14). `State.sys` is
+the syscalls' other mutable state (the return data's program id, the allocator's
+position, per-group sub-structures).
+
+**Log.** `State.log` is the transaction's `LogCollector` (svm-log-collector/src/lib.rs:
+7-44): the messages in order, the bytes counted, and whether `Log truncated` was
+emitted. `log(m)` with a limit `L` (default `Some(10 000)`; the mock `InvokeContext` uses
+the default): if `bytes + |m| >= L` the message is dropped, and the first such drop
+pushes the message `Log truncated` (not counted); otherwise `m` is pushed and counted.
+Without a limit every message is pushed. Lengths are UTF-8 byte lengths. A later short
+message can still be accepted after a truncation.
+
+### 6.11 Host alignment and `translate_mut!` (rt/memory.rs; sys/lib.rs:563-713)
+
+- `translate_type` / `translate_slice` (§6.9) check the **host** alignment of the
+  pointer for `T`'s alignment. The host address of `addr` in region `r` is the region's
+  host buffer plus `addr - r.start`. The model keeps, per region, `hostOff`: the host
+  address of the region's start modulo 16. Stack, heap and the serialized input are
+  `AlignedMemory<16>` (0); rodata is borrowed from the ELF bytes, an
+  `AlignedMemory<16>`, at the rodata segment's file offset (sbpf/elf.rs:254, 579), so
+  its `hostOff` is that offset modulo 16 (0 for the difftest's ELFs).
+- `translate_mut!(…)` (sys/lib.rs:662-713) takes a list of `&mut T` / `&mut [T]`
+  references. It first **touches** each one for store, in order
+  (`map_with_access_violation_handler`; an empty slice is not touched), then
+  translates each for store with the alignment check, then fails with
+  `CopyOverlapping` if two host ranges overlap (`is_nonoverlapping`). Distinct regions
+  are distinct host buffers and an empty slice is a dangling pointer of length 0, so two
+  references overlap iff both are non-empty, in the same region, and their VM ranges
+  overlap.
+- `translate_string_and_do` (sys/lib.rs:581-597): a `u8` load slice, then
+  `str::from_utf8`; invalid UTF-8 (Unicode table 3-7: overlong forms, surrogates, code
+  points above U+10FFFF, truncated sequences) fails with `InvalidString`.
+
+### 6.12 Logging (sys/logging.rs; `Sbpf/Syscalls/Log.lean`)
+
+All return `r0 = 0`. `Program log: ` is `stable_log::program_log` (rt/stable_log.rs:42-44).
+
+| Syscall | Charges, in order | Then |
+|---|---|---|
+| `sol_log_(addr, len)` (4-36) | `max(100, len)` | string at `[addr, addr+len)` (§6.11); log `Program log: <msg>` |
+| `sol_log_64_(a1..a5)` (38-58) | 100 | log `Program log: {a1:#x}, …, {a5:#x}` (`0x` + lowercase hex, `0x0` for 0) |
+| `sol_log_compute_units_()` (60-81) | 100 | log `Program consumption: <r> units remaining`, `r` the meter **after** the charge, no `Program log: ` prefix |
+| `sol_log_pubkey(addr)` (83-107) | 100 | translate a `Pubkey` (32 bytes, align 1, load); log `Program log: <base58>` (five8: one `1` per leading zero byte) |
+| `sol_log_data(addr, n)` (109-154) | 100; then `100·n`; then `Σ lenᵢ` (both saturating) | between the first and second charge, translate `n` `VmSlice<u8>` (16 bytes, align 8) at `addr` (`n·16 > isize::MAX`: `InvalidLength`); after the third, translate each `(ptrᵢ, lenᵢ)`; log `Program data: ` and the base64 (standard, padded) of each field joined by single spaces (`Program data: ` with nothing after for `n = 0`) |
+
+### 6.13 Runtime (sys/lib.rs; `Sbpf/Syscalls/Runtime.lean`)
+
+- **`abort()`** (717-731): fails with `SyscallError::Abort`, charging **nothing** (the
+  meter after the `call`'s own CU is reported).
+- **`sol_panic_(file, len, line, col)`** (733-756): charge `len`; translate the file
+  name as a string (§6.11: invalid UTF-8 is `InvalidString`); then always fail with
+  `SyscallError::Panic`. Nothing is logged by the syscall.
+- **`sol_get_return_data(addr, length, pid)`** (1960-2005): charge 100;
+  `n = min(length, |return data|)`; if `n ≠ 0`: charge `(n + 32) / 250` (often 0),
+  `translate_mut!` `&mut [u8; n]` at `addr` and `&mut Pubkey` at `pid`, copy the first
+  `n` bytes and the return data's program id. Returns the **full** length of the return
+  data. With no return data (initially) nothing is translated.
+- **`sol_get_stack_height()`** (2107-2122): charge 100, return the stack height (1 for
+  a top-level instruction).
+- **`sol_alloc_free_(size, free_addr)`** (758-791): registered (§6.1) and callable from
+  v3. **No charge.** `Layout::from_size_align(size, 8)` (8 = `BPF_ALIGN_OF_U128`, as
+  `check_aligned`) fails iff `size > isize::MAX - 7`: return 0. `free_addr ≠ 0`
+  ("unimplemented"): return 0. Otherwise `BpfAllocator::alloc` (rt/invoke_context.rs:
+  133-160): `pad = (8 - pos % 8) % 8`; if `pos + pad + size ≤ heap_size` (saturating),
+  `pos += pad`, return `MM_HEAP_START + pos` and `pos += size`; else return 0 (`pos`
+  unchanged). `pos` starts at 0 per instruction and `heap_size` is the compute budget's
+  heap size, which is the heap region's length (rt/vm.rs:152-180).
+- **`sol_get_processed_sibling_instruction(index, meta, pid, data, accounts)`**
+  (2007-2105): charge 100. Search the instruction trace (txc/transaction.rs:186-228) in
+  reverse over `0..next_top_level_instruction_index` at stack height 1, else over the
+  last `number_of_cpis_in_trace` entries: skip entries whose caller differs from the
+  current instruction's, stop at an entry of lower stack height, and count entries at
+  the current height from 0 (the current instruction itself); the one with count
+  `index + 1` (saturating) is found. None found: return 0. Found: `translate_mut!` the
+  `ProcessedSiblingInstruction` header (`{data_len: u64, accounts_len: u64}`, 16 bytes,
+  align 8) at `meta` and read it. If both lengths equal the instruction's,
+  `translate_mut!` `&mut Pubkey` at `pid`, `&mut [u8; data_len]` at `data`,
+  `&mut [AccountMeta; accounts_len]` at `accounts` (34 bytes each: key, `is_signer`,
+  `is_writable` as 0/1, align 1) and the header again (overlap rejected), then write the
+  program id, the data and the account metas. Otherwise write the instruction's two
+  lengths into the header. Return 1 either way. The model reads the trace from the
+  environment as `get_instruction_context_at_index_in_trace` presents it (the difftest
+  exports it from the real `TransactionContext`, where all top-level instructions are
+  configured before any runs, as the transaction processor does).
+
+### 6.14 Sysvars and epoch stake (sys/sysvar.rs; sys/lib.rs:2788-2862; `Sbpf/Syscalls/Sysvar.lean`)
+
+The sysvar cache (rt/sysvar_cache.rs) holds each sysvar's **raw account data** (only
+data that deserializes is admitted, `fill_missing_entries`). The typed getters
+deserialize it with bincode (`get_sysvar_obj`; trailing bytes allowed; a `bool` must be
+0 or 1) and write the `repr(C)` in-memory value, whose padding is **zero**
+(`CloneZeroed`):
+
+| Syscall | Type | Size, align | In-memory bytes from bincode `b` |
+|---|---|---|---|
+| `sol_get_clock_sysvar` | `Clock` | 40, 8 | `b[0..40]` |
+| `sol_get_epoch_schedule_sysvar` | `EpochSchedule` | 40, 8 | `b[0..17] ++ 0⁷ ++ b[17..33]` (padding after `warmup`) |
+| `sol_get_rent_sysvar` | `Rent` | 24, 8 | `b[0..17] ++ 0⁷` |
+| `sol_get_epoch_rewards_sysvar` | `EpochRewards` (`align(16)`) | 96, 16 | `b[0..81] ++ 0¹⁵` |
+| `sol_get_last_restart_slot` | `LastRestartSlot` | 8, 8 | `b[0..8]` |
+
+**Typed getter** (`get_sysvar`, sys/sysvar.rs:7-49): charge `100 + size`; (`check_aligned`
+holds); `var_addr ≥ MM_INPUT_START` fails with `InvalidPointer`
+(`syscall_parameter_address_restrictions` is on); `translate_mut!` `&mut T` at
+`var_addr` (writable, host-aligned to `align`); an absent sysvar fails with
+`UnsupportedSysvar` (**after** the translation); write; return 0.
+
+**`sol_get_sysvar(id, var_addr, offset, length)`** (sys/sysvar.rs:170-264): charge
+`100 + 32/250 + max(length/250, 10)`; `var_addr ≥ MM_INPUT_START`: `InvalidPointer`;
+`translate_mut!` `&mut [u8; length]` at `var_addr`; translate the 32-byte id (load);
+`offset + length > u64::MAX` or `var_addr + length > u64::MAX`: `ArithmeticOverflow`;
+an id other than clock, epoch schedule, epoch rewards, rent, slot hashes, stake history,
+last restart slot, or one not in the cache: return **2**; `offset + length >` the
+account data's length: return **1**; else copy the raw bytes
+`data[offset, offset + length)` and return 0. Slot hashes and stake history are reachable
+only here.
+
+**`sol_get_epoch_stake(var_addr)`** (2788-2862): `var_addr = 0`: charge 100, return the
+total epoch stake. Else charge `100 + 32/250 + 10 = 110`, translate a 32-byte vote
+address (load), return its stake (0 if unknown). Both come from the
+`InvokeContextCallback` (the environment's `epochStake`, `voteStakes`).
+
+### 6.15 Not modelled yet
+
+The model of each remaining syscall is `SyscallImpl.unmodelled` in its group's file
+(`Sbpf/Syscalls/Hash.lean`, `Pda.lean`, `Curve.lean`, `Cpi.lean`): it fails with the
+model-only `Fault.unmodelled`. Proofs about runs that exit never meet it; the
+difftest's generator never calls these syscalls.
+
+| Group | File | Syscalls |
+|---|---|---|
+| B | `Hash.lean` | `sol_sha256`, `sol_keccak256`, `sol_blake3`, `sol_sha512` |
+| B | `Pda.lean` | `sol_create_program_address`, `sol_try_find_program_address` |
+| C | `Curve.lean` | `sol_secp256k1_recover`, `sol_curve_validate_point`, `sol_curve_group_op`, `sol_curve_multiscalar_mul`, `sol_curve_decompress`, `sol_curve_pairing_map`, `sol_alt_bn128_group_op`, `sol_alt_bn128_compression`, `sol_big_mod_exp`, `sol_poseidon` |
+| D | `Cpi.lean` | `sol_invoke_signed_c`, `sol_invoke_signed_rust` |
 
 ---
 
@@ -835,7 +1042,8 @@ is observed from this one build of `sbpf-linker` 0.2.8. It was not checked again
 7. **Calls.** `call` with `src=1` is relative: `target = pc + 1 + imm`. `callx` uses
    `reg[dst]` as an absolute vaddr. Depth limit: the 64th nested push faults. Saved
    registers are r6–r9 and r10. Return pc is `call_pc + 1`.
-8. **Syscalls** preserve r1–r10 in the interpreter. Only r0 is written.
+8. **Syscalls** preserve r1–r10 in the interpreter. Only r0 is written. A failed
+   syscall reports the meter at its failure point (staged charges, §6.10).
 9. **CU accounting.** 1 per step (`lddw` = 1). Syscall costs are charged after the
    step that issued them. `sol_remaining_compute_units` sees the `call` step's 1 CU
    and its own 100 already deducted. An instruction runs only if `remaining >= 1`
@@ -855,8 +1063,10 @@ is observed from this one build of `sbpf-linker` 0.2.8. It was not checked again
   loading of a section-less ELF. `load_with_strict_parser` calls
   `parse_section_header_table(..).unwrap()` when `enable_symbol_and_section_labels` is
   set (sbpf/elf.rs:600-608). This was not tested. Default Mollusk has it off.
-- The host-alignment ⇔ VM-alignment equivalence for the memcmp result pointer (§6.6)
-  is derived from `AlignedMemory<HOST_ALIGN=16>` buffers. It is not stated explicitly
-  in source.
+- The host alignment of each region (`hostOff`, §6.11) is derived from
+  `AlignedMemory<HOST_ALIGN=16>` buffers and the ELF layout. It is not stated explicitly
+  in source. Account-data regions under direct mapping (serialized input with
+  accounts) point at the accounts' own buffers; their `hostOff` is for the input
+  model (group E) to supply.
 - `sbpf-linker` 0.2.8's general layout policy (it might emit a PF_R rodata segment
   for other programs) is inferred from one build only.

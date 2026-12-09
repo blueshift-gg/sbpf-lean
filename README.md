@@ -17,12 +17,13 @@ Lean core and Std only (no Mathlib); the toolchain is pinned in `lean-toolchain`
 | Path | |
 |---|---|
 | `Sbpf/Isa.lean`, `Decode.lean`, `Chunks.lean` | instruction set, decoder, the v3 `RequisiteVerifier`, an assembler |
-| `Sbpf/State.lean`, `Memory.lean`, `Syscalls.lean`, `Semantics.lean` | machine state, memory regions and address translation, the modelled syscalls with their CU costs, `step` / `run` |
+| `Sbpf/State.lean`, `Env.lean`, `Env/`, `Memory.lean`, `Semantics.lean` | machine state (with the runtime environment, the log and the syscalls' state), memory regions and address translation, `step` / `run` |
+| `Sbpf/Syscalls.lean`, `Syscalls/` | the 42 registered syscalls: registry, syscall monad and translation helpers (`Basic.lean`), one file per group (`Mem`, `Log`, `Runtime`, `Sysvar` modelled; `Hash`, `Pda`, `Curve`, `Cpi` not yet: they fault `unmodelled`), and the dispatch |
 | `Sbpf/Abi.lean`, `Triple.lean` | the calling convention, specs (`Spec`: `pre`, `post`, `writes`, `cuBound`) and the triple `Satisfies p entry spec`; `Verified` adds the non-vacuity side conditions |
 | `Sbpf/Cfg.lean`, `Symbolic.lean`, `Vcgen.lean`, `VcgenTac.lean` | text views, the control-flow graph, a verified VC generator (`vcgen_sound`, `vcgen_verified`) with loop invariants, variants and call summaries (`Annot`), and the `vcgen_tac` tactic that discharges its obligations |
 | `Sbpf/VcSplit.lean` | the same obligations as separate theorems (`EntryVC`, `CutVC`, `vcgen_sound_split`, `vc_run`), to bound the memory of large proofs |
 | `Sbpf/NoVacuity.lean` | semantic no-vacuity checks: `Satisfies.refute`, `refute_post`, `refute_cu`, `refute_fault`, and `runDepthV` to run bytecode in the kernel |
-| `Sbpf/Main.lean`, `SbpfRun.lean` | `sbpf-run`, the model as a JSON-lines process (the differential tester's model side) |
+| `Sbpf/Main.lean`, `Run/`, `SbpfRun.lean` | `sbpf-run`, the model as a JSON-lines process (the differential tester's model side; `Run/<Group>.lean` read each group's environment) |
 | `Sbpf/Check.lean` | a generic driver for running named functions of a fixed program in the model (used by solana-compiler-builtins' `sbpf-check` and `cu-bound`) |
 | `Sbpf/Test/` | tests: decoding, semantics, triples, the VC generator (with negative "must fail" checks) |
 | `docs/sbpf-v3-semantics.md` | the normative reference the model is written from (the "note" the Lean sources cite), with source citations into `solana-sbpf` and agave |
@@ -49,21 +50,25 @@ make test       # the conformance crate's unit tests
 with Mollusk's exact `Config` and the real agave syscalls, the interpreter again
 with register tracing, and the JIT on x86_64) and in `sbpf-run`, and requires
 agreement on the status or fault kind, the CU left, the full register trace,
-and on exit the registers, return data and memory. See the module doc of
-`conformance/src/difftest.rs`.
+the log, and on exit the registers, return data and memory. Each case carries a
+runtime environment (`conformance/src/env.rs`: sysvars, epoch stakes, log limit,
+instruction trace) that configures the real `InvokeContext`. See the module doc
+of `conformance/src/difftest.rs`.
 
 A run has three parts:
 
 - the opcode-set check: the coverage target's opcode list, the model's
   `mnemonic` table (`Sbpf/Isa.lean`) and the opcodes the v3 verifier accepts
-  must be the same 113 opcodes;
+  must be the same 113 opcodes; and the syscall registry check against the
+  loader's 42 syscalls;
 - the regression cases, `conformance/tests/regressions/**/*.json` (1,100
   boundary cases: `callx` depth checks, exact-CU exhaustion, region straddles,
   one anchor per ALU32 op for its sign or zero extension, ...; regenerate with
   the scripts in `conformance/tests/`);
-- the generated phase: a coverage sweep (one directed case per (opcode, edge
-  class) pair, 726 pairs) and then N random programs. The run fails unless the
-  agreeing cases cover every pair of the target (`conformance/src/coverage.rs`).
+- the generated phase: a coverage sweep (one directed case per (opcode or
+  syscall, edge class) pair) and then N random programs. The run fails unless
+  the agreeing cases cover every pair of the target (`conformance/src/coverage.rs`,
+  and per syscall group `conformance/src/syscalls/`).
 
 ```sh
 lake build sbpf-run
