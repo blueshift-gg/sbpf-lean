@@ -438,7 +438,7 @@ theorem wpStep_sound (hne : s0.frames ≠ []) {P : Nat}
       have hbody := Syscall.body_ok hpre
       generalize sysPost sc _ = t at hbody hk
       have hle := wpNext_budget hk
-      have hkeep := Syscall.body_keeps hw hbody
+      have hkeep := Syscall.body_keeps hw hpre hbody
       have hex : step p s = .next { t with pc := t.pc + 1 } := by
         rw [hstep]
         have hc : opcCls i.opc = .jmp := by rw [hsys.1]; rfl

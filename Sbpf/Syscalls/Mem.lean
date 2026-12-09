@@ -32,6 +32,11 @@ and both failures are the same `SyscallError`.
 
 `sol_memcmp_` writes its `i32` through `translate_mut!`, which checks the **host**
 alignment of the pointer (`Region.hostAligned`, see `Sbpf/Syscalls/Basic.lean`).
+
+Every destination is first *touched* (`touch_slice_mut` / `translate_mut!`,
+`map_with_access_violation_handler`): `sysTouch`, which runs the access-violation handler
+when `map` fails, so a destination in an account's growth reserve grows the account
+first (`Sbpf.accountGrow`, note §4.5.4). Without account regions it is `sysTranslate`.
 -/
 
 namespace Sbpf
@@ -81,10 +86,24 @@ def sysTranslate (s : State) (store : Bool) (addr : BitVec 64) (n : Nat) : Excep
     | .ok _ => .ok ()
     | .error _ => .error .syscall
 
+/-- `touch_slice_mut` / the touch of `translate_mut!` (sys/lib.rs:631-656) for a store
+of `n` bytes at `addr` (`n = 0` is not touched): `map_with_access_violation_handler`,
+i.e. `map`, and if that fails the handler, which may grow an account's data region so
+that the access fits (`Sbpf.accountGrow`). Failures become `Fault.syscall`. -/
+def sysTouch (s : State) (addr : BitVec 64) (n : Nat) : Except Fault State :=
+  if n = 0 then .ok s
+  else match translate s.regions true addr n with
+    | .ok _ => .ok s
+    | .error _ =>
+      match accountGrow s addr n with
+      | some s' => if (translate s'.regions true addr n).toBool then .ok s' else .error .syscall
+      | none => .error .syscall
+
 /-- The `memmove` helper shared by `sol_memcpy_` and `sol_memmove_`
 (sys/mem_ops.rs:136-158): touch and translate `dst` for store, translate `src` for
 load, then `ptr::copy`. With `n = 0` nothing is translated. -/
 def memmoveBody (s : State) (dst src : BitVec 64) (n : Nat) : Except Fault State := do
+  let s ← sysTouch s dst n
   sysTranslate s true dst n
   sysTranslate s false src n
   pure { s with mem := copyMem s.mem dst src n }
@@ -118,7 +137,9 @@ def Syscall.body (sc : Syscall) (s : State) : Except Fault State :=
     -- SyscallMemmove (sys/mem_ops.rs:48-62)
     (memmoveBody s r1 r2 r3.toNat).map (·.setReg 0 0)
   | .memset => do
-    -- SyscallMemset (sys/mem_ops.rs:111-134): fill with `c as u8`
+    -- SyscallMemset (sys/mem_ops.rs:111-134): `translate_mut!` (touch, translate), then
+    -- fill with `c as u8`
+    let s ← sysTouch s r1 r3.toNat
     sysTranslate s true r1 r3.toNat
     pure ({ s with mem := fillMem s.mem r1 r3.toNat (r2.setWidth 8) }.setReg 0 0)
   | .memcmp => do
@@ -130,6 +151,7 @@ def Syscall.body (sc : Syscall) (s : State) : Except Fault State :=
     sysTranslate s false r1 r3.toNat
     sysTranslate s false r2 r3.toNat
     let res := memcmpResult s.mem r1 r2 r3.toNat
+    let s ← sysTouch s r4 4
     match translate s.regions true r4 4 with
     | .error _ => .error .syscall
     | .ok reg =>

@@ -102,7 +102,13 @@ when the access ends beyond the region (a read-only payload region, which only C
 could leave behind, is made writable as step 3 does). When the retried access still fails (the
 growth limits bind) the run ends with an access violation, and the handler's changes to
 the account are unobservable; `accountGrow` therefore only reports growth that makes
-the access fit. The account's data length is the region's length throughout. -/
+the access fit. The account's data length is the region's length throughout.
+
+After step 3 the region's host buffer is the account's `Vec` after `resize` (or after
+`Arc::make_mut` unshared it): a heap block from the allocator whenever the data moved
+(an empty account's dangling pointer always does), which the system allocators of macOS
+and glibc align to 16, or the unmoved buffer, whose offset was already 0 for non-empty
+data. So the grown region's `hostOff` is 0 (note §4.5.3). -/
 
 /-- `MAX_ACCOUNT_DATA_LEN` (txc/lib.rs:19): 10 MiB. -/
 def maxAccountDataLen : Nat := 10 * 1024 * 1024
@@ -138,7 +144,7 @@ def accountGrow (s : State) (addr : BitVec 64) (n : Nat) : Option State :=
         let newLen := if r.len < requested then
           min (min maxLen maxAccountDataLen) (r.len + remaining) else r.len
         if requested ≤ newLen then
-          let r' := { r with len := newLen, writable := true }
+          let r' := { r with len := newLen, writable := true, hostOff := 0 }
           some { s with
             regions := replaceRegion s.regions r r'
             mem := writeBytes s.mem (r.start + BitVec.ofNat 64 r.len)

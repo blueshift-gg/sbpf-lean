@@ -382,8 +382,8 @@ theorem wpInsn_sound {p : Program} {W : BitVec 64 → Prop} {s : State} {i : Ins
 
 `SysWrites W sc s`: every byte the syscall `sc` may store, run in state `s`, is in the
 footprint `W`. `sol_set_return_data` is excluded altogether (`False`): it changes the
-return data, which `AbiOk` keeps. `Syscall.body_keeps` is what the soundness proof
-needs. -/
+return data, which `AbiOk` keeps. `Syscall.body_keeps` (with `sysPre`) is what the
+soundness proof needs. -/
 
 /-- The footprint obligation of a syscall (see above). -/
 def SysWrites (W : BitVec 64 → Prop) (sc : Syscall) (s : State) : Prop :=
@@ -424,47 +424,6 @@ theorem Keeps.mem_range {W : BitVec 64 → Prop} {s : State} {m : Mem} {dst : Bi
     (hm : ∀ x, ¬ (x - dst).toNat < n → m x = s.mem x) : Keeps W s { s with mem := m } :=
   ⟨rfl, rfl, rfl, rfl, rfl, fun x hx => hm x (fun h => hx (hW x h))⟩
 
-theorem memmoveBody_ok {s t : State} {dst src : BitVec 64} {n : Nat}
-    (h : memmoveBody s dst src n = .ok t) : t = { s with mem := copyMem s.mem dst src n } := by
-  unfold memmoveBody at h
-  cases h1 : sysTranslate s true dst n <;> simp only [h1, bind, Except.bind] at h
-  · cases h
-  cases h2 : sysTranslate s false src n <;> simp only [h2, pure, Except.pure] at h
-  · cases h
-  · cases h; rfl
-theorem Syscall.memset_ok {s t : State} (h : Syscall.body .memset s = .ok t) :
-    t = ({ s with mem := fillMem s.mem (s.reg 1) (s.reg 3).toNat ((s.reg 2).setWidth 8) }.setReg 0 0) := by
-  simp only [Syscall.body] at h
-  cases h1 : sysTranslate s true (s.reg 1) (s.reg 3).toNat <;> simp only [h1, bind, Except.bind, pure, Except.pure] at h
-  · cases h
-  · cases h; rfl
-theorem Syscall.memcpy_ok {s t : State} (h : Syscall.body .memcpy s = .ok t) :
-    t = ({ s with mem := copyMem s.mem (s.reg 1) (s.reg 2) (s.reg 3).toNat }.setReg 0 0) := by
-  simp only [Syscall.body] at h
-  split at h
-  · cases h1 : memmoveBody s (s.reg 1) (s.reg 2) (s.reg 3).toNat <;> simp only [h1, Except.map] at h
-    · cases h
-    · cases h; rw [memmoveBody_ok h1]
-  · cases h
-theorem Syscall.memmove_ok {s t : State} (h : Syscall.body .memmove s = .ok t) :
-    t = ({ s with mem := copyMem s.mem (s.reg 1) (s.reg 2) (s.reg 3).toNat }.setReg 0 0) := by
-  simp only [Syscall.body] at h
-  cases h1 : memmoveBody s (s.reg 1) (s.reg 2) (s.reg 3).toNat <;> simp only [h1, Except.map] at h
-  · cases h
-  · cases h; rw [memmoveBody_ok h1]
-theorem Syscall.memcmp_ok {s t : State} (h : Syscall.body .memcmp s = .ok t) :
-    ∃ v, t = ({ s with mem := writeLE s.mem (s.reg 4) 4 v }.setReg 0 0) := by
-  simp only [Syscall.body] at h
-  cases h1 : sysTranslate s false (s.reg 1) (s.reg 3).toNat <;> simp only [h1, bind, Except.bind] at h
-  · cases h
-  cases h2 : sysTranslate s false (s.reg 2) (s.reg 3).toNat <;> simp only [h2] at h
-  · cases h
-  split at h
-  · cases h
-  · split at h
-    · cases h; exact ⟨_, rfl⟩
-    · cases h
-
 theorem copyMem_of_not_mem {m : Mem} {dst src x : BitVec 64} {n : Nat}
     (hx : ¬ (x - dst).toNat < n) : copyMem m dst src n x = m x := by
   show (if (x - dst).toNat < n then _ else m x) = m x
@@ -474,30 +433,6 @@ theorem fillMem_of_not_mem {m : Mem} {dst x : BitVec 64} {n : Nat} {c : BitVec 8
     (hx : ¬ (x - dst).toNat < n) : fillMem m dst n c x = m x := by
   show (if (x - dst).toNat < n then c else m x) = m x
   rw [ite_eq_right hx]
-
-/-- A syscall other than `sol_set_return_data` that succeeds keeps frames, regions,
-return data, CU (its cost was charged before the body), `r10` and every byte outside
-its footprint. -/
-theorem Syscall.body_keeps {W : BitVec 64 → Prop} {sc : Syscall} {s t : State}
-    (hw : SysWrites W sc s) (h : sc.body s = .ok t) : Keeps W s t := by
-  cases sc
-  case memcpy =>
-    rw [Syscall.memcpy_ok h]
-    exact (Keeps.mem_range hw (fun x hx => copyMem_of_not_mem hx)).setReg0 _
-  case memmove =>
-    rw [Syscall.memmove_ok h]
-    exact (Keeps.mem_range hw (fun x hx => copyMem_of_not_mem hx)).setReg0 _
-  case memset =>
-    rw [Syscall.memset_ok h]
-    exact (Keeps.mem_range hw (fun x hx => fillMem_of_not_mem hx)).setReg0 _
-  case memcmp =>
-    obtain ⟨v, rfl⟩ := Syscall.memcmp_ok h
-    exact (Keeps.store (W := W) (s := s) hw v s.pc).setReg0 _
-  case remainingCu =>
-    simp only [Syscall.body] at h
-    cases h
-    exact (Keeps.refl W s).setReg0 _
-  all_goals exact hw.elim
 
 /-! ### Success of a syscall body, in closed form
 
@@ -541,26 +476,63 @@ theorem sysTranslate_eq_ok {s : State} {st : Bool} {a : BitVec 64} {n : Nat}
     · simp [hn]
     · simp [hn, hr]
 
+theorem sysTouch_eq_ok {s : State} {a : BitVec 64} {n : Nat}
+    (h : n = 0 ∨ AccOk s.regions true a n) : sysTouch s a n = .ok s := by
+  unfold sysTouch
+  rcases h with h | ⟨r, hr⟩
+  · simp [h]
+  · by_cases hn : n = 0
+    · simp [hn]
+    · simp [hn, hr]
+
 theorem Syscall.body_ok {sc : Syscall} {s : State} (h : sysPre sc s) :
     sc.body s = .ok (sysPost sc s) := by
   cases sc
   case memcpy =>
     obtain ⟨h1, h2, h3⟩ := h
-    simp only [Syscall.body, h1, ite_true, memmoveBody, sysTranslate_eq_ok h2, sysTranslate_eq_ok h3]
+    simp only [Syscall.body, h1, ite_true, memmoveBody, sysTouch_eq_ok h2, bind, Except.bind, sysTranslate_eq_ok h2,
+      sysTranslate_eq_ok h3]
     rfl
   case memmove =>
     obtain ⟨h2, h3⟩ := h
-    simp only [Syscall.body, memmoveBody, sysTranslate_eq_ok h2, sysTranslate_eq_ok h3]
+    simp only [Syscall.body, memmoveBody, sysTouch_eq_ok h2, bind, Except.bind, sysTranslate_eq_ok h2,
+      sysTranslate_eq_ok h3]
     rfl
   case memset =>
-    simp only [Syscall.body, sysTranslate_eq_ok h]
+    simp only [Syscall.body, sysTouch_eq_ok h, bind, Except.bind, sysTranslate_eq_ok h]
     rfl
   case memcmp =>
     obtain ⟨h1, h2, r, hr, ha⟩ := h
-    simp only [Syscall.body, sysTranslate_eq_ok h1, sysTranslate_eq_ok h2, hr, ha, ite_true]
+    simp only [Syscall.body, sysTranslate_eq_ok h1, sysTranslate_eq_ok h2,
+      sysTouch_eq_ok (Or.inr ⟨r, hr⟩), bind, Except.bind, hr, ha, ite_true]
     rfl
   case remainingCu => rfl
   all_goals exact h.elim
+
+/-- What `sysPost` leaves keeps frames, regions, return data, CU, `r10` and every byte
+outside the footprint. -/
+theorem Syscall.sysPost_keeps {W : BitVec 64 → Prop} {sc : Syscall} {s : State}
+    (hw : SysWrites W sc s) : Keeps W s (sysPost sc s) := by
+  cases sc
+  case memcpy | memmove =>
+    exact (Keeps.mem_range hw (fun x hx => copyMem_of_not_mem hx)).setReg0 _
+  case memset =>
+    exact (Keeps.mem_range hw (fun x hx => fillMem_of_not_mem hx)).setReg0 _
+  case memcmp =>
+    exact (Keeps.store (W := W) (s := s) hw _ s.pc).setReg0 _
+  case remainingCu => exact (Keeps.refl W s).setReg0 _
+  all_goals exact hw.elim
+
+/-- A syscall other than `sol_set_return_data` whose body succeeds where `sysPre` holds
+keeps frames, regions, return data, CU (its cost was charged before the body), `r10`
+and every byte outside its footprint. `sysPre` is needed since the destinations are
+touched through the access-violation handler, which may grow an account's data region
+when they do not fit (note §4.5.4); `sysPre` says they fit. -/
+theorem Syscall.body_keeps {W : BitVec 64 → Prop} {sc : Syscall} {s t : State}
+    (hw : SysWrites W sc s) (hpre : sysPre sc s) (h : sc.body s = .ok t) : Keeps W s t := by
+  rw [Syscall.body_ok hpre] at h
+  cases h
+  exact Syscall.sysPost_keeps hw
 
 /-! ## Memory lemmas
 
