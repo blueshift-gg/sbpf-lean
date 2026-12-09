@@ -6,7 +6,7 @@ import Sbpf.Semantics
 # `sbpf-run`: the model as a process, for the differential test
 
 Reads one JSON case per line on stdin and prints one JSON outcome per line on stdout.
-`xtask difftest` (`xtask/src/difftest.rs`) is the only client; it runs the same case in
+`sbpf-difftest` (`conformance/src/difftest.rs`) is the client; it runs the same case in
 `solana-sbpf` 0.23.0 and compares.
 
 Input (all numbers are JSON integers; `hex` strings are lowercase byte strings):

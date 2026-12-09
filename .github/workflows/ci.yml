@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lean:
+    name: Lean model and proofs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/v4.5.0/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> $GITHUB_PATH
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.elan/toolchains
+            .lake
+          key: ${{ runner.os }}-lean-${{ hashFiles('lean-toolchain', 'lakefile.toml', '**/*.lean') }}
+          restore-keys: |
+            ${{ runner.os }}-lean-
+      # lake build (Sbpf, Sbpf.Test.*, sbpf-run), then no sorry and no axiom
+      # beyond propext, Classical.choice, Quot.sound anywhere in Sbpf.
+      - name: Build and check
+        run: make lean
+
+  rust_lint:
+    name: Rustfmt and Clippy (conformance)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-lint-${{ hashFiles('conformance/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-lint-
+      - name: Get nightly toolchain version
+        id: nightly
+        run: echo "version=$(make nightly-version)" >> $GITHUB_OUTPUT
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.nightly.outputs.version }}
+          components: rustfmt, clippy
+      - name: Rustfmt
+        run: make format
+      - name: Clippy
+        run: make clippy
+
+  difftest:
+    name: Lean model vs solana-sbpf (interpreter + JIT)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Stable rustc version
+        id: rustc
+        run: echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            conformance/target
+          key: ${{ runner.os }}-cargo-conformance-${{ steps.rustc.outputs.version }}-${{ hashFiles('conformance/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-conformance-${{ steps.rustc.outputs.version }}-
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/v4.5.0/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> $GITHUB_PATH
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.elan/toolchains
+            .lake
+          # Separate from the lean job's key: this job builds only sbpf-run, and
+          # a shared key would let its smaller .lake win the save.
+          key: ${{ runner.os }}-lean-model-${{ hashFiles('lean-toolchain', 'lakefile.toml', '**/*.lean') }}
+          restore-keys: |
+            ${{ runner.os }}-lean-model-
+      - name: Unit tests (coverage target, sweep, opcode sets)
+        run: make test
+      # ubuntu-latest is x86_64, so the JIT is compared as well; fail if not.
+      - name: Differential test
+        run: |
+          test "$(uname -m)" = x86_64 || { echo "difftest needs an x86_64 runner for the JIT"; exit 1; }
+          make difftest DIFFTEST_FLAGS=--require-jit
+        env:
+          DIFFTEST_CASES: 10000

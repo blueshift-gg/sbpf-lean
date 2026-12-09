@@ -278,7 +278,7 @@ def Satisfies (p : Program) (entry : Nat) (sp : Spec) : Prop :=
       s.cu - s'.cu ≤ sp.cuBound s
 
 /-- The v3 region table under Mollusk (note §4.1; `harness_case` in
-`xtask/src/difftest.rs`): stack (64 frames), heap (32 KiB) and an input region of
+solana-compiler-builtins' `xtask/src/difftest.rs`): stack (64 frames), heap (32 KiB) and an input region of
 `inputLen` bytes. There is no rodata region: our `.so` has no `PF_R` segment, and
 `Program` carries none. -/
 def v3Regions (inputLen : Nat) : List Region :=

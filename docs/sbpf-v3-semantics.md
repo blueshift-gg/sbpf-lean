@@ -1,5 +1,7 @@
 # sBPF v3 execution semantics: reference for the Lean model
 
+> Origin: written for [solana-compiler-builtins](https://github.com/blueshift-gg/solana-compiler-builtins) and moved here with the model. "Our tests", "our builtins" and "our `.so`" (§6, §7.2) refer to that repository and its `program-test` harness.
+
 Date: 2026-12-03. Scope: the VM our tests actually run, which is `solana-sbpf` 0.23.0
 under `solana-program-runtime` 4.3.0 / `solana-syscalls` 4.3.0 /
 `solana-bpf-loader-program` 4.3.0, driven by `mollusk-svm` 0.16.0 (all versions

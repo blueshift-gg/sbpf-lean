@@ -1,0 +1,104 @@
+# sbpf-lean
+
+A Lean 4 model of sBPF v3, as executed by `solana-sbpf` 0.23.0 under the
+configuration Mollusk 0.16.0 and agave 4.3 (`solana-program-runtime` /
+`solana-syscalls` 4.3.0) use, together with a proof framework for sBPF
+bytecode and a differential tester that checks the model against the real VM.
+
+It was extracted from
+[solana-compiler-builtins](https://github.com/blueshift-gg/solana-compiler-builtins),
+where it is used to prove the shipped builtins (`__multi3`, `__udivti3`,
+`memcpy`, `__adddf3`, ...) correct on their sBPF v3 bytes, CU bounds included.
+
+Lean core and Std only (no Mathlib); the toolchain is pinned in `lean-toolchain`.
+
+## What is in it
+
+| Path | |
+|---|---|
+| `Sbpf/Isa.lean`, `Decode.lean`, `Chunks.lean` | instruction set, decoder, the v3 `RequisiteVerifier`, an assembler |
+| `Sbpf/State.lean`, `Memory.lean`, `Syscalls.lean`, `Semantics.lean` | machine state, memory regions and address translation, the modelled syscalls with their CU costs, `step` / `run` |
+| `Sbpf/Abi.lean`, `Triple.lean` | the calling convention, specs (`Spec`: `pre`, `post`, `writes`, `cuBound`) and the triple `Satisfies p entry spec`; `Verified` adds the non-vacuity side conditions |
+| `Sbpf/Cfg.lean`, `Symbolic.lean`, `Vcgen.lean`, `VcgenTac.lean` | text views, the control-flow graph, a verified VC generator (`vcgen_sound`, `vcgen_verified`) with loop invariants, variants and call summaries (`Annot`), and the `vcgen_tac` tactic that discharges its obligations |
+| `Sbpf/VcSplit.lean` | the same obligations as separate theorems (`EntryVC`, `CutVC`, `vcgen_sound_split`, `vc_run`), to bound the memory of large proofs |
+| `Sbpf/NoVacuity.lean` | semantic no-vacuity checks: `Satisfies.refute`, `refute_post`, `refute_cu`, `refute_fault`, and `runDepthV` to run bytecode in the kernel |
+| `Sbpf/Main.lean`, `SbpfRun.lean` | `sbpf-run`, the model as a JSON-lines process (the differential tester's model side) |
+| `Sbpf/Check.lean` | a generic driver for running named functions of a fixed program in the model (used by solana-compiler-builtins' `sbpf-check` and `cu-bound`) |
+| `Sbpf/Test/` | tests: decoding, semantics, triples, the VC generator (with negative "must fail" checks) |
+| `docs/sbpf-v3-semantics.md` | the normative reference the model is written from (the "note" the Lean sources cite), with source citations into `solana-sbpf` and agave |
+| `conformance/` | the differential tester (Rust): `sbpf-lean-conformance` library and the `sbpf-difftest` binary |
+
+Every theorem rests only on the kernel and `propext`, `Classical.choice`,
+`Quot.sound`: no `sorry`, no `native_decide`, no `bv_decide`. `make lean`
+checks this for every declaration of the `Sbpf` library (`scripts/lean-check.sh`).
+
+## Building and checking
+
+```sh
+make lean       # lake build (Sbpf, Sbpf.Test.*, sbpf-run) + sorry/axiom check
+make difftest   # model vs solana-sbpf: regressions, coverage sweep, 10000 generated cases
+make test       # the conformance crate's unit tests
+```
+
+`make difftest` takes `DIFFTEST_CASES`, `DIFFTEST_SEED` and `DIFFTEST_FLAGS`
+(e.g. `--require-jit`). It needs elan and stable Rust.
+
+## The differential tester
+
+`conformance/` runs each case in the reference (the `solana-sbpf` interpreter
+with Mollusk's exact `Config` and the real agave syscalls, the interpreter again
+with register tracing, and the JIT on x86_64) and in `sbpf-run`, and requires
+agreement on the status or fault kind, the CU left, the full register trace,
+and on exit the registers, return data and memory. See the module doc of
+`conformance/src/difftest.rs`.
+
+A run has three parts:
+
+- the opcode-set check: the coverage target's opcode list, the model's
+  `mnemonic` table (`Sbpf/Isa.lean`) and the opcodes the v3 verifier accepts
+  must be the same 113 opcodes;
+- the regression cases, `conformance/tests/regressions/**/*.json` (1,100
+  boundary cases: `callx` depth checks, exact-CU exhaustion, region straddles,
+  one anchor per ALU32 op for its sign or zero extension, ...; regenerate with
+  the scripts in `conformance/tests/`);
+- the generated phase: a coverage sweep (one directed case per (opcode, edge
+  class) pair, 726 pairs) and then N random programs. The run fails unless the
+  agreeing cases cover every pair of the target (`conformance/src/coverage.rs`).
+
+```sh
+lake build sbpf-run
+cd conformance && cargo run --release --bin sbpf-difftest -- --regressions --cases 10000
+```
+
+`sbpf-difftest --help` lists the options. A mismatching generated case is saved
+under `conformance/target/difftest-failures/` in the regression format.
+
+## Using it from another Lake package
+
+```toml
+# lakefile.toml
+[[require]]
+name = "sbpf-lean"
+git = "https://github.com/blueshift-gg/sbpf-lean"
+rev = "<commit>"
+# or, for a local checkout next to yours:
+# path = "../sbpf-lean"
+```
+
+then `import Sbpf` (or individual modules such as `Sbpf.VcgenTac`,
+`Sbpf.VcSplit`, `Sbpf.NoVacuity`). The dependent package must use the same
+toolchain (`lean-toolchain`). `lake build sbpf-run` from the dependent package
+builds the model executable; `lake query sbpf-run` prints its path.
+
+To reuse the differential tester from Rust, depend on the library crate:
+
+```toml
+sbpf-lean-conformance = { git = "https://github.com/blueshift-gg/sbpf-lean", rev = "<commit>" }
+```
+
+and call `sbpf_lean_conformance::run::generic` (opcode set, regressions,
+generated phase) plus your own cases through `difftest::check`.
+
+## License
+
+MIT, see `LICENSE`.

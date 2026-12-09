@@ -4,7 +4,7 @@ import Sbpf.Semantics
 # Tests of the executable semantics
 
 Hand-assembled programs run with `Sbpf.run`. The differential test
-(`make difftest`, `xtask/src/difftest.rs`) is the real check against `solana-sbpf`;
+(`make difftest`, `conformance/src/difftest.rs`) is the real check against `solana-sbpf`;
 these pin a few behaviours of note §3-§6 in the Lean build itself, and every
 expected value here was confirmed by that test.
 -/
