@@ -222,7 +222,8 @@ fn run_cpi(ic: &mut Ctx2, ix: &Ix) -> Result<(), String> {
     ic.pop().map_err(|e| format!("pop cpi: {e:?}"))
 }
 
-type Ctx2<'a, 'b> = InvokeContext<'a, 'b>;
+/// The `InvokeContext` of a run (any lifetimes).
+pub type Ctx2<'a, 'b> = InvokeContext<'a, 'b>;
 
 /// Configure top-level instruction `i` (`configure_instruction_at_index`,
 /// with the deduplication map `configure_top_level_instruction_for_tests`
@@ -364,6 +365,9 @@ macro_rules! with_env {
             tx.current.data = $data;
         }
         setup_tx(&mut $invoke_context, &tx).expect("transaction setup");
+        crate::syscalls::hash::configure(&mut $invoke_context, &env.hash).expect("hash env");
+        crate::syscalls::curve::configure(&mut $invoke_context, &env.curve).expect("curve env");
+        crate::syscalls::cpi::configure(&mut $invoke_context, &env.cpi).expect("cpi env");
     };
 }
 
@@ -455,6 +459,9 @@ pub fn model_env(env: &Env) -> Value {
             "next_top_level": tc.next_top_level_instruction_index(),
             "cpis": tc.number_of_cpis_in_trace(),
         },
+        "hash": crate::syscalls::hash::model_env(&env.hash),
+        "curve": crate::syscalls::curve::model_env(&env.curve),
+        "cpi": crate::syscalls::cpi::model_env(&env.cpi),
     });
     drop(log_collector);
     out

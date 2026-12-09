@@ -22,7 +22,11 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{difftest::hexser, generate::Rng};
+use crate::{
+    difftest::hexser,
+    generate::Rng,
+    syscalls::{cpi::CpiEnv, curve::CurveEnv, hash::HashEnv},
+};
 
 /// A sysvar the cache can hold, by the field name `sbpf-run` uses.
 pub const SYSVARS: &[&str] = &[
@@ -108,6 +112,13 @@ pub struct Env {
     pub vote_stakes: Vec<([u8; 32], u64)>,
     #[serde(default)]
     pub tx: Tx,
+    /// The other groups' parts (`crate::syscalls::<group>`).
+    #[serde(default, skip_serializing_if = "HashEnv::is_default")]
+    pub hash: HashEnv,
+    #[serde(default, skip_serializing_if = "CurveEnv::is_default")]
+    pub curve: CurveEnv,
+    #[serde(default, skip_serializing_if = "CpiEnv::is_default")]
+    pub cpi: CpiEnv,
 }
 
 /// A hex-serialized byte string.
@@ -124,6 +135,9 @@ impl Default for Env {
             epoch_stake: 0,
             vote_stakes: Vec::new(),
             tx: Tx::default(),
+            hash: HashEnv::default(),
+            curve: CurveEnv::default(),
+            cpi: CpiEnv::default(),
         }
     }
 }
