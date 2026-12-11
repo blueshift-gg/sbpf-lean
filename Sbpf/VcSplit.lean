@@ -73,15 +73,18 @@ theorem vcgen_sound_split {p : Program} {entry : Nat} {sp : Spec} {a : Annot p}
 end Sbpf
 
 /-- Unfold `EntryVC`/`CutVC`/`CutVCIf` (and `lemmas`), introduce the hypotheses and execute
-the paths with the `simp` of `vcgen_obligations`. -/
+the paths with the `simp` of `vcgen_obligations`. An erasure `-lemma` acts on that `simp`
+(it is passed to the `simp only` that unfolds only if `lemma` is one of its own). -/
 syntax (name := vcRun) "vc_run" (" [" Lean.Parser.Tactic.simpArg,* "]")? : tactic
 
 macro_rules
   | `(tactic| vc_run $[[$args,*]]?) => do
     let args := args.map (·.getElems) |>.getD #[]
+    let onlyArgs := Sbpf.SimpOnly.onlyArgs (·.raw)
+      #[`Sbpf.EntryVC, `Sbpf.CutVC, `Sbpf.CutVCIf, `Sbpf.reduceClosedGetD] args
     `(tactic| (
       set_option linter.unusedSimpArgs false in
-      simp only [Sbpf.EntryVC, Sbpf.CutVC, Sbpf.CutVCIf, Sbpf.reduceClosedGetD, $args,*]
+      simp only [Sbpf.EntryVC, Sbpf.CutVC, Sbpf.CutVCIf, Sbpf.reduceClosedGetD, $onlyArgs,*]
       intros
       set_option linter.unusedSimpArgs false in
       set_option maxRecDepth 100000 in

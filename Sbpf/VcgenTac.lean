@@ -246,7 +246,9 @@ macro "vcgen_split" : tactic => `(tactic|
 
 /-- `vcgen_obligations [lemmas]`, on a goal `allProps (vcs p entry sp a)`: one goal per
 cut point, each path executed symbolically by `simp`. The `lemmas` must unfold the
-spec and the annotation (and anything else the obligations should see through). -/
+spec and the annotation (and anything else the obligations should see through). An erasure
+`-lemma` acts on that `simp` (it is passed to the `simp only` that splits `vcs` only if
+`lemma` is one of its own). -/
 syntax (name := vcgenObligations) "vcgen_obligations"
   (" [" Lean.Parser.Tactic.simpArg,* "]")? : tactic
 
@@ -265,12 +267,45 @@ syntax (name := vcgenUnfold) "vcgen_unfold" (" (" &"a" " := " term ")")?
 syntax (name := vcgenTac) "vcgen_tac" (" (" &"a" " := " term ")")?
   (" [" Lean.Parser.Tactic.simpArg,* "]")? : tactic
 
+namespace Sbpf.SimpOnly
+open Lean Parser.Tactic
+
+/-- The name a `simp` argument adds or erases: `(true, n)` for `-n`, `(false, n)` for `n`
+(with `↓`/`↑`/`←`); `none` for `*` or a term other than an identifier. -/
+def argName? (a : Syntax) : Option (Bool × Name) :=
+  if a.isOfKind ``simpErase then
+    if a[1].isIdent then some (true, a[1].getId.eraseMacroScopes) else none
+  else if a.isOfKind ``simpLemma then
+    if a[2].isIdent then some (false, a[2].getId.eraseMacroScopes) else none
+  else none
+
+/-- The arguments for the `simp only` of `vcgen_obligations` or `vc_run`, whose set is
+`fixed` and the lemmas of `args`: an erasure there is a no-op (and a "does not have the
+`[simp]` attribute" warning) unless its lemma is one added before it, so the other erasures
+are left out. A lemma counts as added before when one name is a suffix of the other
+(`-reduceClosedGetD` under `open Sbpf`); an erasure that is not an identifier is kept. -/
+def onlyArgs {α : Type} (raw : α → Syntax) (fixed : Array Name) (args : Array α) : Array α :=
+  Id.run do
+  let mut added := fixed
+  let mut out := #[]
+  for a in args do
+    match argName? (raw a) with
+    | some (false, n) => added := added.push n; out := out.push a
+    | some (true, n) =>
+      if added.any fun m => n.isSuffixOf m || m.isSuffixOf n then out := out.push a
+    | none => out := out.push a
+  return out
+
+end Sbpf.SimpOnly
+
 macro_rules
   | `(tactic| vcgen_obligations $[[$args,*]]?) => do
     let args := args.map (·.getElems) |>.getD #[]
+    let onlyArgs := Sbpf.SimpOnly.onlyArgs (·.raw)
+      #[`Sbpf.vcs, `List.map, `Sbpf.allProps, `Sbpf.reduceClosedGetD] args
     `(tactic| (
       set_option linter.unusedSimpArgs false in
-      simp only [Sbpf.vcs, List.map, Sbpf.allProps, Sbpf.reduceClosedGetD, $args,*]
+      simp only [Sbpf.vcs, List.map, Sbpf.allProps, Sbpf.reduceClosedGetD, $onlyArgs,*]
       refine And.intro ?_ ?_
       · first
           | (simp [Sbpf.CutsAnnotated, $args,*]; done)
